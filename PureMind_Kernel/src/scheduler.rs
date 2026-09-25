@@ -91,6 +91,20 @@ impl LimbicScheduler {
         Ok(())
     }
 
+    /// Пробуждает поток, переводя его в состояние Ready
+    pub fn wake_up(&mut self, id: NeuronId) {
+        if let Some(thread) = self.threads[id as usize].as_mut() {
+            thread.state = ThreadState::Ready;
+        }
+    }
+
+    /// Переводит поток в состояние сна
+    pub fn sleep(&mut self, id: NeuronId) {
+        if let Some(thread) = self.threads[id as usize].as_mut() {
+            thread.state = ThreadState::Sleeping;
+        }
+    }
+
     /// Выбор следующего потока на основе максимального веса (приоритета)
     pub fn pick_next_thread(&mut self) -> Option<usize> {
         let mut best_thread = None;
@@ -98,6 +112,7 @@ impl LimbicScheduler {
 
         for (id, thread_opt) in self.threads.iter().enumerate() {
             if let Some(thread) = thread_opt {
+                // ИГНОРИРУЕМ спящие потоки
                 if thread.state == ThreadState::Ready || thread.state == ThreadState::Running {
                     if thread.priority > max_priority {
                         max_priority = thread.priority;
@@ -107,5 +122,32 @@ impl LimbicScheduler {
             }
         }
         best_thread
+    }
+
+    /// Переключение на следующий поток по правилам Лимбика
+    pub unsafe fn schedule(&mut self, old_rsp: *mut usize) {
+        // 1. Сохраняем состояние текущего потока
+        if let Some(current) = self.threads[self.current_thread].as_mut() {
+            current.context.rsp = *old_rsp;
+            current.state = ThreadState::Ready;
+            
+            // Лимбическая динамика: снижаем приоритет за использование ресурсов
+            if current.priority > current.base_priority {
+                current.priority -= 1;
+            }
+        }
+
+        // 2. Выбираем следующего
+        if let Some(next_id) = self.pick_next_thread() {
+            self.current_thread = next_id;
+            let next_rsp = self.threads[next_id].as_ref().unwrap().context.rsp;
+            
+            if let Some(next_thread) = self.threads[next_id].as_mut() {
+                next_thread.state = ThreadState::Running;
+            }
+
+            // 3. Переключаем контекст
+            crate::switch_context(old_rsp, &next_rsp);
+        }
     }
 }

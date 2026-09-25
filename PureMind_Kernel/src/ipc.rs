@@ -12,8 +12,11 @@ pub type NeuronId = u32;
 pub enum SignalType {
     Data = 0,            // Передача обычных данных
     Interrupt = 1,      // Срочное прерывание/событие
-    SystemRequest = 2,   // Запрос к системным службам
+    SystemRequest = 2,  // Запрос к системным службам
     Homeostasis = 3,     // Сигналы состояния здоровья системы
+    LifePulse = 4,       // Импульс от Ствола (Heartbeat)
+    ThalamicGate = 5,    // Сигнал-разрешение от Таламуса
+    Emergency = 6,      // КРИТИЧЕСКИЙ СИГНАЛ ВЫЖИВАНИЯ
 }
 
 /// Структура сообщения (Синапс)
@@ -36,6 +39,33 @@ impl SynapseMessage {
             priority,
             payload: data,
         }
+    }
+}
+
+/// Синаптический вес связи между двумя нейронами
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SynapseWeight {
+    pub source_id: NeuronId,
+    pub target_id: NeuronId,
+    pub weight: u32,
+    pub activation_count: u32,
+}
+
+impl SynapseWeight {
+    pub const fn new(source: NeuronId, target: NeuronId) -> Self {
+        Self {
+            source_id: source,
+            target_id: target,
+            weight: 1, // Начальный вес
+            activation_count: 0,
+        }
+    }
+
+    pub fn strengthen(&mut self) {
+        self.activation_count += 1;
+        // Вес растет логарифмически или линейно в зависимости от активаций
+        self.weight += 1;
     }
 }
 
