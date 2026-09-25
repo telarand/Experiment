@@ -1,0 +1,125 @@
+//! Синаптический IPC (Inter-Process Communication)
+//! Модуль обеспечивает передачу сообщений между функциональными блоками ядра.
+
+use core::ptr;
+
+/// Уникальный идентификатор нейрона (модуля)
+pub type NeuronId = u32;
+
+/// Типы сигналов в системе
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalType {
+    Data = 0,            // Передача обычных данных
+    Interrupt = 1,      // Срочное прерывание/событие
+    SystemRequest = 2,   // Запрос к системным службам
+    Homeostasis = 3,     // Сигналы состояния здоровья системы
+}
+
+/// Структура сообщения (Синапс)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SynapseMessage {
+    pub source_id: NeuronId,
+    pub target_id: NeuronId,
+    pub signal_type: SignalType,
+    pub priority: u32,
+    pub payload: [u8; 32],
+}
+
+impl SynapseMessage {
+    pub const fn new(source: NeuronId, target: NeuronId, s_type: SignalType, priority: u32, data: [u8; 32]) -> Self {
+        Self {
+            source_id: source,
+            target_id: target,
+            signal_type: s_type,
+            priority,
+            payload: data,
+        }
+    }
+}
+
+/// Кольцевой буфер для почтового ящика нейрона
+pub struct Mailbox {
+    buffer: [SynapseMessage; 16],
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl Mailbox {
+    pub const fn new() -> Self {
+        // Инициализация массива пустыми сообщениями
+        // В no_std без Default используем ручное заполнение
+        Self {
+            buffer: [SynapseMessage {
+                source_id: 0,
+                target_id: 0,
+                signal_type: SignalType::Data,
+                priority: 0,
+                payload: [0; 32],
+            }; 16],
+            head: 0,
+            tail: 0,
+            count: 0,
+        }
+    }
+
+    /// Попытка добавить сообщение в ящик
+    pub fn push(&mut self, msg: SynapseMessage) -> Result<(), &'static str> {
+        if self.count == 16 {
+            return Err("Mailbox Full");
+        }
+        self.buffer[self.tail] = msg;
+        self.tail = (self.tail + 1) % 16;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Попытка извлечь сообщение из ящика
+    pub fn pop(&mut self) -> Option<SynapseMessage> {
+        if self.count == 0 {
+            return None;
+        }
+        let msg = self.buffer[self.head];
+        self.head = (self.head + 1) % 16;
+        self.count -= 1;
+        Some(msg)
+    }
+}
+
+/// Центральный диспетчер сообщений
+pub struct SynapseDispatcher {
+    // В будущем здесь будет динамический массив ящиков, 
+    // сейчас для теста создадим фиксированное количество
+    pub mailboxes: [Mailbox; 4], 
+}
+
+impl SynapseDispatcher {
+    pub const fn new() -> Self {
+        Self {
+            mailboxes: [
+                Mailbox::new(),
+                Mailbox::new(),
+                Mailbox::new(),
+                Mailbox::new(),
+            ],
+        }
+    }
+
+    /// Отправка сообщения через диспетчер
+    pub fn send(&mut self, msg: SynapseMessage) -> Result<(), &'static str> {
+        if msg.target_id >= 4 {
+            return Err("Target NeuronId out of range");
+        }
+        self.mailboxes[msg.target_id as usize].push(msg)
+    }
+
+    /// Получение сообщения для конкретного нейрона
+    pub fn receive(&mut self, neuron_id: NeuronId) -> Option<SynapseMessage> {
+        if neuron_id >= 4 {
+            return None;
+        }
+        self.mailboxes[neuron_id as usize].pop()
+    }
+}
