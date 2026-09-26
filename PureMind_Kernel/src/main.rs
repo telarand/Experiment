@@ -7,20 +7,22 @@ global_asm!(
     ".section .text",
     ".global switch_context",
     "switch_context:",
-    "    push rbp",
-    "    push rbx",
-    "    push r12",
-    "    push r13",
-    "    push r14",
-    "    push r15",
+    "    // Сохраняем регистры в структуру (rdi - указатель на старый контекст)",
+    "    mov [rdi + 8], rbp",
+    "    mov [rdi + 16], rbx",
+    "    mov [rdi + 24], r12",
+    "    mov [rdi + 32], r13",
+    "    mov [rdi + 40], r14",
+    "    mov [rdi + 48], r15",
     "    mov [rdi], rsp",
+    "    // Загружаем регистры из структуры (rsi - указатель на новый контекст)",
     "    mov rsp, [rsi]",
-    "    pop r15",
-    "    pop r14",
-    "    pop r13",
-    "    pop r12",
-    "    pop rbx",
-    "    pop rbp",
+    "    mov rbp, [rsi + 8]",
+    "    mov rbx, [rsi + 16]",
+    "    mov r12, [rsi + 24]",
+    "    mov r13, [rsi + 32]",
+    "    mov r14, [rsi + 40]",
+    "    mov r15, [rsi + 48]",
     "    ret"
 );
 
@@ -33,7 +35,7 @@ use crate::ipc::{SynapseDispatcher, SynapseMessage, SignalType, SynapseWeight};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
 
 extern "C" {
-    fn switch_context(old_rsp: *mut usize, new_rsp: *const usize);
+    fn switch_context(old_rsp: *mut usize, new_rsp: *const crate::scheduler::ThreadContext);
 }
 
 // Глобальный планировщик и диспетчер для доступа из задач
@@ -46,6 +48,12 @@ static mut SYNAPSES: [SynapseWeight; 4] = [
     SynapseWeight::new(0, 0), // Заглушки
     SynapseWeight::new(0, 0),
 ];
+
+pub extern "C" fn noop_task() {
+    loop {
+        core::hint::spin_loop();
+    }
+}
 
 #[entry]
 fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
@@ -65,7 +73,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
     unsafe {
         DISPATCHER = Some(SynapseDispatcher::new());
-        
+
         let mut sched = LimbicScheduler::new();
 
         // --- ФУНКЦИОНАЛЬНЫЕ ОТДЕЛЫ МОЗГА ---
@@ -88,14 +96,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         if msg.signal_type == SignalType::LifePulse {
                             // ОБУЧЕНИЕ: Укрепляем синапс Ствол -> Таламус
                             SYNAPSES[0].strengthen();
-                            
+
                             // Рассчитываем приоритет на основе веса синапса
                             let dynamic_priority = 10 + SYNAPSES[0].weight;
-                            
+
                             if let Some(s) = SCHEDULER.as_mut() {
                                 s.wake_up(2);
                             }
-                            
+
                             let gate_msg = SynapseMessage::new(1, 2, SignalType::ThalamicGate, dynamic_priority, [0xBB; 32]);
                             let _ = disp.send(gate_msg);
                         }
@@ -124,7 +132,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let t_stem = Thread::new(0, &mut STACK_STEM, 30, stem_task as usize);
         let t_thalamus = Thread::new(1, &mut STACK_THALAMUS, 20, thalamus_task as usize);
         let mut t_cortex = Thread::new(2, &mut STACK_CORTEX, 10, cortex_task as usize);
-        
+
         t_cortex.state = ThreadState::Sleeping;
 
         let _ = sched.add_thread(t_stem);
@@ -135,15 +143,16 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         let mut current_rsp = 0usize;
         let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
-        
+
         // Запускаем серию импульсов для имитации обучения
-        for i in 0..5 {
+        for i in 0..10 {
             let _ = stdout.write_fmt(format_args!("Pulse iteration {}: \r\n", i));
             if let Some(s) = SCHEDULER.as_mut() {
+                s.check_homeostasis();
                 s.schedule(&mut current_rsp);
             }
         }
-        
+
         let _ = stdout.write_fmt(format_args!("Learning test complete. Returned to main.\r\n"));
     }
 

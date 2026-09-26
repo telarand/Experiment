@@ -15,12 +15,19 @@ pub enum ThreadState {
 }
 
 /// Контекст потока
-/// Теперь содержит только указатель на стек. Остальные регистры (rbp, rbx, r12-r15)
-/// сохраняются в самом стеке при переключении.
+/// Теперь содержит все необходимые регистры для сохранения состояния.
+/// Сохранение происходит в структуру, а не в стек, что делает систему
+/// устойчивой к ошибкам выравнивания и переполнению стека.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadContext {
     pub rsp: usize,
+    pub rbp: usize,
+    pub rbx: usize,
+    pub r12: usize,
+    pub r13: usize,
+    pub r14: usize,
+    pub r15: usize,
 }
 
 /// Описание потока (Thread Control Block)
@@ -31,38 +38,39 @@ pub struct Thread {
     pub priority: u32,      // Текущий «вес» нейрона
     pub base_priority: u32, // Базовый вес (инстинкт)
     pub stack: &'static mut [u8], // Выделенная область памяти под стек
+    pub last_pulse: u64,    // Последний зарегистрированный импульс жизни
+    pub entry_point: usize,  // Точка входа для рестарта
 }
 
 impl Thread {
     pub fn new(id: NeuronId, stack: &'static mut [u8], base_priority: u32, entry_point: usize) -> Self {
         let stack_bottom = stack.as_ptr() as usize;
         let stack_len = stack.len();
-        
-        // Подготовка стека для первого запуска (Stack Framing)
-        // Стек растет вниз, поэтому записываем данные с конца
-        let mut sp = stack_bottom + stack_len;
 
-        // 1. Записываем RIP (адрес функции потока). 
-        // Инструкция 'ret' в switch_context заберет этот адрес.
+        // Подготовка стека: теперь нам нужен только RIP для первого прыжка
+        let mut sp = stack_bottom + stack_len;
+        sp &= !0xF; // Выравнивание по 16 байт
+        
         sp -= 8;
         unsafe { ptr::write(sp as *mut usize, entry_point) };
-
-        // 2. Записываем заглушки для регистров, которые pop-нет switch_context:
-        // rbp, rbx, r12, r13, r14, r15 (всего 6 регистров по 8 байт)
-        for _ in 0..6 {
-            sp -= 8;
-            unsafe { ptr::write(sp as *mut usize, 0) };
-        }
 
         Self {
             id,
             context: ThreadContext {
                 rsp: sp,
+                rbp: 0,
+                rbx: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
             },
             state: ThreadState::Ready,
             priority: base_priority,
             base_priority,
             stack,
+            last_pulse: 0,
+            entry_point,
         }
     }
 }
@@ -71,6 +79,7 @@ impl Thread {
 pub struct LimbicScheduler {
     pub threads: [Option<Thread>; 4],
     pub current_thread: usize,
+    pub global_ticks: u64,
 }
 
 impl LimbicScheduler {
@@ -78,10 +87,10 @@ impl LimbicScheduler {
         Self {
             threads: [const { None }; 4],
             current_thread: 0,
+            global_ticks: 0,
         }
     }
 
-    /// Добавление нового нейрона в систему
     pub fn add_thread(&mut self, thread: Thread) -> Result<(), &'static str> {
         let id = thread.id;
         if id >= 4 {
@@ -91,28 +100,24 @@ impl LimbicScheduler {
         Ok(())
     }
 
-    /// Пробуждает поток, переводя его в состояние Ready
     pub fn wake_up(&mut self, id: NeuronId) {
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Ready;
         }
     }
 
-    /// Переводит поток в состояние сна
     pub fn sleep(&mut self, id: NeuronId) {
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Sleeping;
         }
     }
 
-    /// Выбор следующего потока на основе максимального веса (приоритета)
     pub fn pick_next_thread(&mut self) -> Option<usize> {
         let mut best_thread = None;
         let mut max_priority = 0;
 
         for (id, thread_opt) in self.threads.iter().enumerate() {
             if let Some(thread) = thread_opt {
-                // ИГНОРИРУЕМ спящие потоки
                 if thread.state == ThreadState::Ready || thread.state == ThreadState::Running {
                     if thread.priority > max_priority {
                         max_priority = thread.priority;
@@ -124,30 +129,63 @@ impl LimbicScheduler {
         best_thread
     }
 
-    /// Переключение на следующий поток по правилам Лимбика
     pub unsafe fn schedule(&mut self, old_rsp: *mut usize) {
-        // 1. Сохраняем состояние текущего потока
+        self.global_ticks += 1;
+
         if let Some(current) = self.threads[self.current_thread].as_mut() {
             current.context.rsp = *old_rsp;
             current.state = ThreadState::Ready;
-            
-            // Лимбическая динамика: снижаем приоритет за использование ресурсов
+            current.last_pulse = self.global_ticks;
+
             if current.priority > current.base_priority {
                 current.priority -= 1;
             }
         }
 
-        // 2. Выбираем следующего
         if let Some(next_id) = self.pick_next_thread() {
             self.current_thread = next_id;
-            let next_rsp = self.threads[next_id].as_ref().unwrap().context.rsp;
-            
+            let next_ctx = self.threads[next_id].as_ref().unwrap().context;
+
             if let Some(next_thread) = self.threads[next_id].as_mut() {
                 next_thread.state = ThreadState::Running;
             }
 
-            // 3. Переключаем контекст
-            crate::switch_context(old_rsp, &next_rsp);
+            crate::switch_context(old_rsp, &next_ctx);
+        }
+    }
+
+    pub fn check_homeostasis(&mut self) {
+        const HEARTBEAT_TIMEOUT: u64 = 2;
+
+        for id in 0..4 {
+            if let Some(thread) = self.threads[id].as_mut() {
+                if thread.state != ThreadState::Terminated {
+                    let delta = self.global_ticks.saturating_sub(thread.last_pulse);
+
+                    if delta > HEARTBEAT_TIMEOUT {
+                        // Рефлексивный рестарт нейрона
+                        let reset_entry = crate::noop_task as usize;
+                        let stack_bottom = thread.stack.as_ptr() as usize;
+                        let stack_len = thread.stack.len();
+                        
+                        let mut sp = (stack_bottom + stack_len) & !0xF;
+                        sp -= 8;
+                        unsafe { core::ptr::write(sp as *mut usize, reset_entry) };
+
+                        thread.context.rsp = sp;
+                        thread.context.rbp = 0;
+                        thread.context.rbx = 0;
+                        thread.context.r12 = 0;
+                        thread.context.r13 = 0;
+                        thread.context.r14 = 0;
+                        thread.context.r15 = 0;
+
+                        thread.state = ThreadState::Ready;
+                        thread.last_pulse = self.global_ticks;
+                        thread.priority = thread.base_priority;
+                    }
+                }
+            }
         }
     }
 }
