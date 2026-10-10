@@ -1,7 +1,0 @@
-cargo:rerun-if-changed=D:\Experiment\PureMind_Kernel\Cargo.toml
-cargo:rustc-link-search=native=D:\Experiment\PureMind_Kernel\target\bootimage\bootloader\x86_64-bootloader\release\build\bootloader/d90126eaf9eeab1a\out
-cargo:rustc-link-lib=static=kernel_bin-puremind_kernel
-cargo:rerun-if-env-changed=KERNEL
-cargo:rerun-if-env-changed=KERNEL_MANIFEST
-cargo:rerun-if-changed=D:\Experiment\PureMind_Kernel\target\x86_64-unknown-none\debug\puremind_kernel
-cargo:rerun-if-changed=build.rs

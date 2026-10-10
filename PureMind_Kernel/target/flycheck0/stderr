@@ -1,4 +1,0 @@
-    Checking puremind_kernel v0.1.0 (D:\Experiment\PureMind_Kernel)
-error: could not compile `puremind_kernel` (bin "puremind_kernel" test) due to 1 previous error; 1 warning emitted
-warning: build failed, waiting for other jobs to finish...
-error: could not compile `puremind_kernel` (bin "puremind_kernel") due to 1 previous error; 1 warning emitted

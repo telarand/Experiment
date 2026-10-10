@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(abi_x86_interrupt)]
 
 use core::arch::global_asm;
 
@@ -28,6 +29,7 @@ global_asm!(
 
 mod ipc;
 mod scheduler;
+mod interrupts;
 
 use uefi::prelude::*;
 use core::fmt::Write;
@@ -72,6 +74,12 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     static mut STACK_CORTEX: [u8; 4096] = [0; 4096];
 
     unsafe {
+        // ВРЕМЕННО ОТКЛЮЧЕНО для локализации Triple Fault.
+        // Проверяем, падает ли система просто при настройке PIT или только при активации IDT.
+        // crate::interrupts::InterruptManager::init();
+        crate::interrupts::InterruptManager::init_pit(100);
+        // crate::interrupts::InterruptManager::enable();
+
         DISPATCHER = Some(SynapseDispatcher::new());
 
         let mut sched = LimbicScheduler::new();
