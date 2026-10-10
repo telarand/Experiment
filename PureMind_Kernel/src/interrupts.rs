@@ -4,6 +4,9 @@
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 /// Определение таблицы IDT
+/// static mut обосновано: InterruptDescriptorTable::load() требует
+/// &'static mut — регистрирует указатель IDTR навсегда. spin::Mutex здесь
+/// не подходит (guard не живёт достаточно долго). Будет переработано в WP-3.
 pub static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
 /// Менеджер прерываний
@@ -15,9 +18,8 @@ impl InterruptManager {
         unsafe {
             // Регистрируем обработчик Page Fault для диагностики
             IDT.page_fault.set_handler_fn(page_fault_handler);
-            
+
             // Загружаем IDT в процессор
-            // Используем метод load напрямую из структуры InterruptDescriptorTable
             IDT.load();
         }
     }
@@ -48,10 +50,8 @@ pub extern "x86-interrupt" fn page_fault_handler(
 
 /// Обработчик таймера (заглушка до настройки маппинга IRQ)
 pub extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    unsafe {
-        if let Some(s) = crate::SCHEDULER.as_mut() {
-            s.global_ticks += 1;
-        }
+    if let Some(s) = crate::SCHEDULER.lock().as_mut() {
+        s.global_ticks += 1;
     }
     unsafe {
         core::arch::asm!("out 0x20, al", in("al") 0x20u8);

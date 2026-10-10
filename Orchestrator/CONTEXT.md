@@ -62,6 +62,11 @@ qemu_boot(name="pmos",
 - OVMF: `D:\Experiment\PureMind_Kernel\OVMF.fd` (локальная копия).
 - ⚠️ **Загрузка идёт через UEFI Shell**, а не сразу. Рабочий способ: дождаться `Shell>`
   и ввести `FS0:\EFI\BOOT\BOOTX64.EFI` (проверено — ядро запускается).
+  ⚠️ **Особенность `qemu_type`:** первые символы могут «съедаться», если ввод начался
+  до готовности оболочки (наблюдалось: вместо `FS0:\...` в shell пришло `0:\...`
+  → `'...' is not recognized`). Поэтому **сначала дождаться `Shell>`**
+  (`qemu_wait_serial("Shell>")`), и если команда не распознана — **перечитать serial и
+  повторить ввод**, прежде чем делать выводы о ядре.
 - ✅ **Вывод ядра читается через `qemu_serial`** — OVMF дублирует UEFI stdout в COM1.
   Значит, для автоматизации подходит `qemu_wait_serial`:
   `qemu_wait_serial(name="pmos", text="Learning test complete")`.
@@ -94,15 +99,15 @@ qemu_boot(name="pmos",
 | Режим | `no_std`, bare-metal |
 | Таргет | `x86_64-unknown-uefi` |
 | Загрузка | UEFI → OVMF → QEMU |
-| Зависимости | `uefi 0.24`, `uefi-services 0.21`, `x86_64 0.15.5` |
+| Зависимости | `uefi 0.24`, `uefi-services 0.21`, `x86_64 0.15.5`, `spin 0.9` |
 | Feature-флаг | `#![feature(abi_x86_interrupt)]` (в `main.rs`) |
 
-**Чего в зависимостях пока нет, но потребуется:** `spin` (Mutex для глобального состояния),
-аллокатор (`linked_list_allocator` или собственный).
+**Чего в зависимостях пока нет, но потребуется:** аллокатор
+(`linked_list_allocator` или собственный) — для WP-2. `spin` добавлен в WP-0.
 
 ---
 
-## 3. Инвентаризация кода (сверено 2026-10-10)
+## 3. Инвентаризация кода (сверено 2026-10-10, после WP-0)
 
 `PureMind_Kernel/src/` содержит **ровно 4 файла**:
 
@@ -111,13 +116,18 @@ qemu_boot(name="pmos",
 - `global_asm!` с процедурой `switch_context` — **структурное** сохранение контекста:
   регистры пишутся/читаются в структуру `ThreadContext` (по образцу Redox OS),
   стек используется только для адреса возврата.
-- Глобальное состояние: `static mut SCHEDULER`, `DISPATCHER`, `SYNAPSES` —
-  все `Option<...>` / массивы, доступ через `.as_mut()`. ⚠️ Это UB при вытеснении.
+  ✅ **Сохраняет RFLAGS** (`pushfq`/`popfq`) — добавлено в WP-0 (флаг IF критичен в UEFI).
+- Глобальное состояние: `SCHEDULER` / `DISPATCHER` / `SYNAPSES` —
+  `spin::Mutex<Option<...>>` / `spin::Mutex<[SynapseWeight; 4]>`.
+  ✅ **WP-0 убрал `static mut`** с этих трёх глобалов (доступ через `.lock()`).
+  ⚠️ `IDT` в `interrupts.rs` остался `static mut` — см. блок ниже.
 - Три задачи-нейрона: `stem_task`, `thalamus_task`, `cortex_task` —
   реализуют контур **Ствол → Таламус → Кора** с синаптической пластичностью.
 - `noop_task` — бесконечный цикл (`loop { spin_loop() }`), используется как
   точка входа при рефлекторном рестарте. ✅ Соответствует правилу «без `ret`».
 - Стеки потоков — **статические массивы** `[u8; 4096]` (`STACK_STEM/THALAMUS/CORTEX`).
+  ⚠️ Доступ через `&mut STACK_*` в `unsafe`-блоке (warning `static_mut_refs`).
+  Снимается в WP-2 динамическими стеками (`allocate_stack`).
 - Прогон: 10 итераций «импульса обучения» (`for i in 0..10`), каждая вызывает
   `check_homeostasis()` и `schedule()`.
 - Прерывания: `init_pit(100)` **активна**; `InterruptManager::init()` и `enable()`
@@ -133,7 +143,9 @@ qemu_boot(name="pmos",
 
 ### `scheduler.rs` — Планировщик «Лимбик»
 - `ThreadState`: Ready / Running / Sleeping / Terminated.
-- `ThreadContext` (`repr(C)`): `rsp, rbp, rbx, r12..r15`.
+- `ThreadContext` (`repr(C)`): `rsp, rbp, rbx, r12..r15, rflags`
+  (смещения: rsp=0, rbp=8, rbx=16, r12=24, r13=32, r14=40, r15=48, **rflags=56**).
+  ✅ `rflags` добавлен в WP-0 — соответствует `pushfq`/`popfq` в `switch_context`.
 - `Thread` (TCB): `id, context, state, priority, base_priority, stack, last_pulse, entry_point`.
 - `LimbicScheduler`: `threads: [Option<Thread>; 4]`, `current_thread`, `global_ticks`.
 - `pick_next_thread()` — выбирает поток с максимальным `priority` среди Ready/Running.
@@ -141,10 +153,14 @@ qemu_boot(name="pmos",
   вызывает `switch_context`.
 - `check_homeostasis()` — **Watchdog**: `HEARTBEAT_TIMEOUT = 2` тика; при превышении —
   **рефлекторный рестарт** нейрона (сброс стека + контекста, переход на `noop_task`).
-- ⚠️ `switch_context` **не сохраняет RFLAGS** (`pushfq`/`popfq` отсутствует).
+  ✅ В WP-0 рестарт-каст исправлен: `noop_task as *const () as usize`;
+  контекст инициализируется `rflags: 0` вместе с остальными регистрами.
 
 ### `interrupts.rs`
 - `static mut IDT: InterruptDescriptorTable`.
+  ⚠️ **Оставлен `static mut` намеренно** (WP-0): `InterruptDescriptorTable::load()`
+  требует `&'static mut`, а guard `spin::Mutex` живёт недостаточно долго (E0597).
+  Будет переработано в WP-3 (собственный GDT/IDT-трамплин).
 - `InterruptManager::init()` — регистрирует `page_fault_handler`, грузит IDT.
 - `init_pit(hz)` — настройка PIT (Square Wave, делитель).
 - `enable()` — `sti`.
@@ -170,6 +186,14 @@ qemu_boot(name="pmos",
 - ✅ Состояния Сна/Пробуждения, стресс-буст приоритета по `Emergency`.
 - ✅ Настройка PIT (но прерывания не активированы).
 
+**WP-0 (2026-10-10) — ✅ завершён и сверен в QEMU через qemu-mcp:**
+`static mut` → `spin::Mutex` на `SCHEDULER`/`DISPATCHER`/`SYNAPSES`,
+`pushfq`/`popfq` + `rflags` в `ThreadContext`, унификация кастов, обработка `Result`.
+Прогон: полный контур «Hello, Pure Mind OS!» → 10 импульсов →
+`Plasticity Test Finished.` — **поведение идентично предыдущему, без Triple Fault**.
+Остаток: `static mut IDT` (технический, до WP-3) и `static mut STACK_*`
+(до WP-2).
+
 ---
 
 ## 5. Блокеры и аварии (из `DEBT_AND_FAILURES.md` + памяти проекта)
@@ -192,17 +216,28 @@ qemu_boot(name="pmos",
   с ручным управлением сегментами и кадром.
 - **RFLAGS не сохраняется** в текущем `switch_context`. Нужно `pushfq`/`popfq`,
   иначе нестабильное состояние процессора (особенно флаг прерываний IF).
+  ✅ **Выполнено в WP-0** — `pushfq`/`popfq` + поле `rflags` в `ThreadContext`.
+- **`InterruptDescriptorTable::load()` и `spin::Mutex` несовместимы** (E0597):
+  `load()` требует `&'static mut`, а `MutexGuard` — короткоживущий.
+  Поэтому `IDT` остаётся `static mut` **намеренно** до WP-3.
 - **Рестарт-кадр должен быть выровнен** так, чтобы суммарное смещение стека было кратно 16.
 
 ---
 
-## 6. Технический долг (из `TECHNICAL_DEBT_ANALYSIS.md`)
+## 6. Технический долг (из `TECHNICAL_DEBT_ANALYSIS.md` + статус после WP-0)
 
-1. **`static mut` UB** (высокий риск) — `SCHEDULER`/`DISPATCHER`/`SYNAPSES`.
-   В кооперативном режиме работает, при вытеснении → повреждение данных, Triple Fault.
-   → Заменить на `spin::Mutex` или атомики. **Обязательно до включения прерываний.**
-2. **Кастинг функций** `f as usize` → `f as *const () as usize`.
-3. **Игнорируемые `Result`** — `stdout.clear()`, `write_fmt()`.
+1. ~~**`static mut` UB** (высокий риск) — `SCHEDULER`/`DISPATCHER`/`SYNAPSES`.~~
+   ✅ **Закрыто в WP-0** — переведены на `spin::Mutex`.
+   ⚠️ Остаток: `static mut IDT` (`interrupts.rs`) — технически обоснован (E0597, см. §5),
+   и `static mut STACK_*` (`main.rs`) — до динамических стеков в WP-2.
+2. ~~**Кастинг функций** `f as usize` → `f as *const () as usize`.~~
+   ✅ **Закрыто в WP-0** — все три точки входа и рестарт-каст унифицированы.
+3. ~~**Игнорируемые `Result`** — `stdout.clear()`, `write_fmt()`.~~
+   ✅ **Закрыто в WP-0** — `let _ = ...` (заглушка; полный логирование — когда будет
+   свой вывод, не UEFI stdout).
+
+**Открытый долг (не из WP-0):** `DEBT_AND_FAILURES.md` п. 5 упоминает `paging.rs`,
+которого в дереве **нет** — расхождение зафиксировано в §3.
 
 ---
 

@@ -18,6 +18,7 @@ pub enum ThreadState {
 /// Теперь содержит все необходимые регистры для сохранения состояния.
 /// Сохранение происходит в структуру, а не в стек, что делает систему
 /// устойчивой к ошибкам выравнивания и переполнению стека.
+/// rflags включён для сохранения флагов процессора (включая IF) при переключении.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadContext {
@@ -28,6 +29,7 @@ pub struct ThreadContext {
     pub r13: usize,
     pub r14: usize,
     pub r15: usize,
+    pub rflags: usize,
 }
 
 /// Описание потока (Thread Control Block)
@@ -64,6 +66,7 @@ impl Thread {
                 r13: 0,
                 r14: 0,
                 r15: 0,
+                rflags: 0,
             },
             state: ThreadState::Ready,
             priority: base_priority,
@@ -164,10 +167,10 @@ impl LimbicScheduler {
 
                     if delta > HEARTBEAT_TIMEOUT {
                         // Рефлексивный рестарт нейрона
-                        let reset_entry = crate::noop_task as usize;
+                        let reset_entry = crate::noop_task as *const () as usize;
                         let stack_bottom = thread.stack.as_ptr() as usize;
                         let stack_len = thread.stack.len();
-                        
+
                         let mut sp = (stack_bottom + stack_len) & !0xF;
                         sp -= 8;
                         unsafe { core::ptr::write(sp as *mut usize, reset_entry) };
@@ -179,6 +182,7 @@ impl LimbicScheduler {
                         thread.context.r13 = 0;
                         thread.context.r14 = 0;
                         thread.context.r15 = 0;
+                        thread.context.rflags = 0;
 
                         thread.state = ThreadState::Ready;
                         thread.last_pulse = self.global_ticks;
