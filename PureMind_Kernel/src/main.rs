@@ -38,6 +38,7 @@ mod ipc;
 mod scheduler;
 mod interrupts;
 mod stem;
+mod allocator;
 
 use uefi::prelude::*;
 use core::fmt::Write;
@@ -77,10 +78,23 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
     let _ = stdout.write_fmt(format_args!("Initializing Plasticity System...\r\n"));
 
-    // Стек для рабочих потоков
-    static mut STACK_STEM: [u8; 4096] = [0; 4096];
-    static mut STACK_THALAMUS: [u8; 4096] = [0; 4096];
-    static mut STACK_CORTEX: [u8; 4096] = [0; 4096];
+    // Стеки нейронов — из аллокатора WP-2 (динамические, с учётом владельца).
+    // Заменяют статические STACK_*: снимают warning static_mut_refs и дают
+    // Стволу программную изоляцию регионов (allocator::regions_of).
+    let stack_stem = crate::allocator::allocate_stack_for(4096, "stem");
+    let stack_thalamus = crate::allocator::allocate_stack_for(4096, "thalamus");
+    let stack_cortex = crate::allocator::allocate_stack_for(4096, "cortex");
+
+    // Аллокатор не паникует — при исчерпании кучи откажем и остановим ядро.
+    let (stack_stem, stack_thalamus, stack_cortex) = match (stack_stem, stack_thalamus, stack_cortex) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
+            let (used, total) = crate::allocator::heap_status();
+            let _ = stdout.write_fmt(format_args!("heap {}/{} slots used\r\n", used, total));
+            loop {}
+        }
+    };
 
     // ВРЕМЕННО ОТКЛЮЧЕНО для локализации Triple Fault.
     // Проверяем, падает ли система просто при настройке PIT или только при активации IDT.
@@ -139,21 +153,18 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
         }
 
-        // unsafe обоснование: эксклюзивный доступ к статическим стекам потоков
-        // до старта планировщика; switch_context использует их как сырую память.
-        unsafe {
-            let t_stem = Thread::new(0, &mut STACK_STEM, 30, stem_task as *const () as usize);
-            let t_thalamus = Thread::new(1, &mut STACK_THALAMUS, 20, thalamus_task as *const () as usize);
-            let mut t_cortex = Thread::new(2, &mut STACK_CORTEX, 10, cortex_task as *const () as usize);
+        // Стеки получены из аллокатора как &'static mut [u8] — unsafe не нужен.
+        let t_stem = Thread::new(0, stack_stem, 30, stem_task as *const () as usize);
+        let t_thalamus = Thread::new(1, stack_thalamus, 20, thalamus_task as *const () as usize);
+        let mut t_cortex = Thread::new(2, stack_cortex, 10, cortex_task as *const () as usize);
 
-            t_cortex.state = ThreadState::Sleeping;
+        t_cortex.state = ThreadState::Sleeping;
 
-            let _ = sched.add_thread(t_stem);
-            let _ = sched.add_thread(t_thalamus);
-            let _ = sched.add_thread(t_cortex);
+        let _ = sched.add_thread(t_stem);
+        let _ = sched.add_thread(t_thalamus);
+        let _ = sched.add_thread(t_cortex);
 
-            *SCHEDULER.lock() = Some(sched);
-        }
+        *SCHEDULER.lock() = Some(sched);
 
         let mut current_rsp = 0usize;
         let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
