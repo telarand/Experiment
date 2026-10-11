@@ -156,40 +156,4 @@ impl LimbicScheduler {
             crate::switch_context(old_rsp, &next_ctx);
         }
     }
-
-    pub fn check_homeostasis(&mut self) {
-        const HEARTBEAT_TIMEOUT: u64 = 2;
-
-        for id in 0..4 {
-            if let Some(thread) = self.threads[id].as_mut() {
-                if thread.state != ThreadState::Terminated {
-                    let delta = self.global_ticks.saturating_sub(thread.last_pulse);
-
-                    if delta > HEARTBEAT_TIMEOUT {
-                        // Рефлексивный рестарт нейрона
-                        let reset_entry = crate::noop_task as *const () as usize;
-                        let stack_bottom = thread.stack.as_ptr() as usize;
-                        let stack_len = thread.stack.len();
-
-                        let mut sp = (stack_bottom + stack_len) & !0xF;
-                        sp -= 8;
-                        unsafe { core::ptr::write(sp as *mut usize, reset_entry) };
-
-                        thread.context.rsp = sp;
-                        thread.context.rbp = 0;
-                        thread.context.rbx = 0;
-                        thread.context.r12 = 0;
-                        thread.context.r13 = 0;
-                        thread.context.r14 = 0;
-                        thread.context.r15 = 0;
-                        thread.context.rflags = 0;
-
-                        thread.state = ThreadState::Ready;
-                        thread.last_pulse = self.global_ticks;
-                        thread.priority = thread.base_priority;
-                    }
-                }
-            }
-        }
-    }
 }

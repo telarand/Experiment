@@ -37,6 +37,7 @@ global_asm!(
 mod ipc;
 mod scheduler;
 mod interrupts;
+mod stem;
 
 use uefi::prelude::*;
 use core::fmt::Write;
@@ -162,8 +163,17 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             let _ = stdout.write_fmt(format_args!("Pulse iteration {}: \r\n", i));
             // unsafe: schedule() вызывает switch_context — ручное переключение контекста
             unsafe {
+                // Ствол: рассылка LifePulse + watchdog (рефлекторный рестарт упавших
+                // нейронов). Оба глобала лочатся в своём блоке, чтобы schedule()
+                // ниже не вызывался под чужим локом.
+                {
+                    let mut sched_guard = SCHEDULER.lock();
+                    let mut disp_guard = DISPATCHER.lock();
+                    if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
+                        crate::stem::pulse(s, d, &mut *stdout);
+                    }
+                }
                 if let Some(s) = SCHEDULER.lock().as_mut() {
-                    s.check_homeostasis();
                     s.schedule(&mut current_rsp);
                 }
             }
