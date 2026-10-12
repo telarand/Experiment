@@ -96,11 +96,8 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         }
     };
 
-    // ВРЕМЕННО ОТКЛЮЧЕНО для локализации Triple Fault.
-    // Проверяем, падает ли система просто при настройке PIT или только при активации IDT.
-    // crate::interrupts::InterruptManager::init();
-    crate::interrupts::InterruptManager::init_pit(100);
-    // crate::interrupts::InterruptManager::enable();
+    // WP-3: полная 256-векторная IDT + маскировка 8259 (таймер — LAPIC на 0x20).
+    crate::interrupts::InterruptManager::init();
 
     *DISPATCHER.lock() = Some(SynapseDispatcher::new());
 
@@ -193,6 +190,60 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         let _ = stdout.write_fmt(format_args!("Learning test complete. Returned to main.\r\n"));
 
     let _ = stdout.write_fmt(format_args!("Plasticity Test Finished.\r\n"));
+
+    // WP-3 шаг 1-2: включаем прерывания. Если гипотеза research spike верна,
+    // ядро не падает (полная IDT, all-present). Затем выводим счётчик тиков
+    // таймера — он должен расти.
+    //
+    // Диагностика LAPIC: APIC_BASE (MSR 0x1B) + timer registers (MMIO).
+    let apic_base = unsafe { crate::interrupts::rdmsr_pub(0x1B) };
+    let _ = stdout.write_fmt(format_args!(
+        "APIC_BASE = {:#x} (EXTD={})\r\n",
+        apic_base,
+        apic_base & (1 << 10) != 0
+    ));
+    crate::interrupts::InterruptManager::enable();
+    let _ = stdout.write_fmt(format_args!("Interrupts enabled. Waiting for timer ticks...\r\n"));
+    // OVMF оставил LAPIC-таймер замаскированным (LVT=0x30005: vec=0x05,
+    // mask=1, IC=0xFFFFFFFF) — тик не доставляется. Перепрограммируем
+    // на вектор 0x20, periodic, unmasked.
+    crate::interrupts::InterruptManager::setup_timer();
+    let _ = stdout.write_fmt(format_args!("LAPIC timer programmed (vec 0x20, periodic).\r\n"));
+    // Диагностика доставки: почему тик не приходит? Снимем ключевые
+    // регистры LAPIC: SVR (bit 8 = global enable), TPR (порог приоритета),
+    // LVT timer (vector + mask + mode), divide, initial count.
+    {
+        let svr = unsafe { crate::interrupts::read_lapic32(0xF0) };
+        let tpr = unsafe { crate::interrupts::read_lapic32(0x80) };
+        let lvt = unsafe { crate::interrupts::read_lapic32(0x320) };
+        let div = unsafe { crate::interrupts::read_lapic32(0x3E0) };
+        let init_cnt = unsafe { crate::interrupts::read_lapic32(0x380) };
+        let _ = stdout.write_fmt(format_args!(
+            "LAPIC: SVR={:#x} (EN={}) TPR={:#x} LVT={:#x} (vec={:#x} mask={}) DIV={:#x} IC={:#x}\r\n",
+            svr, svr & (1 << 8) != 0, tpr, lvt, lvt & 0xFF, lvt & (1 << 16) != 0, div, init_cnt
+        ));
+    }
+    // LAPIC-таймер OVMF считает медленнее ожидаемых 10 мс — ждём подольше:
+    // 15 итераций по ~2M циклов ожидания.
+    for _wait in 0..15 {
+        let mut spin = 0u64;
+        while spin < 2_000_000 {
+            core::hint::spin_loop();
+            spin += 1;
+        }
+        // Состояние LAPIC-таймера: current count (0xFEE00390) и IRR вектора 0x20.
+        let lapic_cur = unsafe { crate::interrupts::read_lapic32(0x390) };
+        let irr_vec32 = unsafe { crate::interrupts::read_lapic32(0x200 + (0x20 / 32) * 0x10) };
+        // ISR вектора 0x20 (0x100): если бит залип — EOI не отработал.
+        let isr_vec32 = unsafe { crate::interrupts::read_lapic32(0x100 + (0x20 / 32) * 0x10) };
+        let _ = stdout.write_fmt(format_args!(
+            "ticks = {}, lapic_cur = {:#x}, irr32 = {:#x}, isr32 = {:#x}\r\n",
+            crate::interrupts::ticks(),
+            lapic_cur,
+            irr_vec32,
+            isr_vec32
+        ));
+    }
 
     loop {}
 }
