@@ -30,11 +30,16 @@
 //!
 //! ⛔ Paging не активируется (отдельный блокер, WP-3 его не касается).
 
+use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::VirtAddr;
 
 /// Вектор таймера Local APIC, настроенный прошивкой OVMF (10 мс).
 const TIMER_VECTOR: u8 = 0x20;
+
+/// Вектор кооперативной уступки процессора (программное прерывание).
+/// Идёт в тот же ASM-трамплин, что и таймер — отличий в кадре нет.
+const YIELD_VECTOR: u8 = 0x40;
 
 /// Начальный счёт LAPIC-таймера (periodic, divide-by-2).
 ///
@@ -62,11 +67,33 @@ pub static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 /// Счётчик тиков таймера — улика шага 2: растёт ≈100 раз/сек.
 pub static mut TICKS: u64 = 0;
 
+/// Сегменты кода и стека, выставленные прошивкой UEFI (OVMF: CS=0x38, SS=0x30).
+///
+/// Захватываются один раз при `init` — hardcoded константы здесь стали бы
+/// бомбой: кадр `iretq` для свежей нити должен содержать те же селекторы,
+/// что использует процессор, иначе первый же старт нити даст #GP.
+pub(crate) static KERNEL_CS: AtomicU16 = AtomicU16::new(0);
+pub(crate) static KERNEL_SS: AtomicU16 = AtomicU16::new(0);
+
 /// Безопасное чтение счётчика тиков (из основного контекста).
 pub fn ticks() -> u64 {
     // SAFETY: чтение выровненного u64 по статическому адресу; перекрытие
     // возможно только из обработчика таймера, а чтение не разрушает данные.
     unsafe { core::ptr::read_volatile(&raw const TICKS) }
+}
+
+/// Вызывается из ASM-трамплина на каждом тике таймера.
+///
+/// Инкремент счётчика тиков + EOI контроллеру LAPIC. Порядок именно такой:
+/// сначала EOI, потом планировщик — пока мы выбираем нить, LAPIC уже
+/// готов доставить следующий тик.
+pub(crate) fn on_timer_tick() {
+    // SAFETY: атомарный инкремент по статическому адресу; трамплин выполняется
+    // с выключенным IF — гонки с другим обработчиком нет.
+    unsafe {
+        TICKS += 1;
+    }
+    send_eoi();
 }
 
 /// true, если APIC работает в режиме x2APIC (EOI через MSR, не MMIO).
@@ -106,17 +133,15 @@ fn send_eoi() {
     }
 }
 
-/// Обработчик тика таймера (вектор 0x20).
-///
-/// Пока минимальный: считает тики и шлёт EOI. Переключение контекста
-/// добавляется следующим шагом WP-3 (ASM-трамплин).
-pub extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    // SAFETY: атомарный инкремент по статическому адресу; IF сброшен
-    // interrupt-gate'ом — гонки с другим обработчиком нет.
-    unsafe {
-        TICKS += 1;
-    }
-    send_eoi();
+// ASM-трамплины, определённые в `main.rs` через `global_asm!`.
+//
+// Векторы 0x20 (таймер) и 0x40 (кооперативная уступка) ссылаются на них.
+// Трамплин сам управляет кадром `iretq` и переключением стека —
+// `extern "x86-interrupt"` здесь не подходит: компилятор не знает, что мы
+// меняем стек, и кадр возврата оказывается не на вершине.
+extern "C" {
+    fn timer_handler_asm();
+    fn yield_handler_asm();
 }
 
 /// Обработчик-заглушка для всех остальных векторов.
@@ -182,9 +207,15 @@ fn fill_all_vectors() {
         set_exc!(vmm_communication_exception);
         set_exc!(security_exception);
 
-        // Таймер — единственный вектор с настоящим обработчиком.
+        // Таймер — ASM-трамплин: сохраняет полный контекст, шлёт EOI,
+        // переключает нить через `timer_preempt` и возвращается через `iretq`.
         IDT.slice_mut(TIMER_VECTOR..=TIMER_VECTOR)[0]
-            .set_handler_addr(VirtAddr::new(timer_interrupt_handler as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(timer_handler_asm as *const () as usize as u64));
+
+        // Кооперативная уступка (int 0x40) — тот же механизм переключения,
+        // но без EOI (программное прерывание не нужно подтверждать).
+        IDT.slice_mut(YIELD_VECTOR..=YIELD_VECTOR)[0]
+            .set_handler_addr(VirtAddr::new(yield_handler_asm as *const () as usize as u64));
     }
 }
 
@@ -204,6 +235,12 @@ impl InterruptManager {
             core::arch::asm!("out 0xA1, al", in("al") 0xFFu8);
             core::arch::asm!("out 0x21, al", in("al") 0xFFu8);
         }
+
+        // Захватываем сегменты прошивки — они нужны для построения кадра
+        // `iretq` свежей нити (см. scheduler::build_start_frame).
+        // SAFETY: чтение селекторов в CPL 0, без побочных эффектов.
+        KERNEL_CS.store(unsafe { read_cs() }, Ordering::Relaxed);
+        KERNEL_SS.store(unsafe { read_ss() }, Ordering::Relaxed);
 
         fill_all_vectors();
 
@@ -271,6 +308,36 @@ pub unsafe fn read_lapic32(offset: u32) -> u32 {
 pub unsafe fn write_lapic32(offset: u32, value: u32) {
     let base = unsafe { rdmsr(MSR_IA32_APIC_BASE) } & 0xFFFFF000;
     unsafe { core::ptr::write_volatile((base + offset as u64) as *mut u32, value) }
+}
+
+/// Прочитать селектор CS — нужен для кадра `iretq` свежей нити.
+///
+/// SAFETY: чтение селектора в CPL 0, без побочных эффектов.
+unsafe fn read_cs() -> u16 {
+    let value: u16;
+    unsafe {
+        core::arch::asm!(
+            "mov {value:r}, cs",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+/// Прочитать селектор SS — нужен для кадра `iretq` свежей нити.
+///
+/// SAFETY: чтение селектора в CPL 0, без побочных эффектов.
+unsafe fn read_ss() -> u16 {
+    let value: u16;
+    unsafe {
+        core::arch::asm!(
+            "mov {value:r}, ss",
+            value = out(reg) value,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    value
 }
 
 /// Чтение model-specific register (привилегированная инструкция, CPL 0).

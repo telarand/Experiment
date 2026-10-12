@@ -17,7 +17,6 @@
 //! главная петля через [`pulse`] под локами `SCHEDULER` и `DISPATCHER`.
 
 use core::fmt::Write;
-use core::ptr;
 
 use crate::ipc::{NeuronId, SignalType, SynapseDispatcher, SynapseMessage};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
@@ -139,8 +138,9 @@ pub fn check_watchdog(scheduler: &mut LimbicScheduler, writer: &mut impl Write) 
 ///
 /// Имитирует старт потока с чистого листа:
 ///   - стек сбрасывается и выкладывается стартовым кадром как в
-///     `Thread::new`: точка входа нейрона + трамплин `thread_exit` сверху;
-///   - контекст обнуляется (`rflags: 0` и все регистры в 0);
+///     `Thread::new` — для этого используется общий `build_start_frame`
+///     (тот же формат, что и кадр, оставшийся после реального прерывания);
+///   - контекст обнуляется (указатель блока регистров перестраивается);
 ///   - поток переходит в `Ready`, обновляется `last_pulse`,
 ///     приоритет возвращается к базовому.
 ///
@@ -152,33 +152,15 @@ pub fn check_watchdog(scheduler: &mut LimbicScheduler, writer: &mut impl Write) 
 ///
 /// Правила из CONTEXT §5/§6 (соблюдены):
 ///   - рестарт-кадр выровнен так, что итоговое смещение стека кратно 16;
-///   - `rflags: 0` — флаг IF выключен (прерывания всё ещё отключены до WP-3).
+///   - RFLAGS свежей нити — 0x202 (IF=1), кадр — полного формата iretq.
 pub fn restart_neuron(thread: &mut Thread, ticks: u64) {
     // Реальная точка входа нейрона: рестарт повторяет его функцию.
     let reset_entry = thread.entry_point;
-    let stack_bottom = thread.stack.as_ptr() as usize;
-    let stack_len = thread.stack.len();
 
-    // Рестарт-кадр, идентичный Thread::new: switch_context делает
-    // `mov rsp, [ctx.rsp]; ret` — выталкивает точку входа, а её `ret`
-    // уходит в трамплин завершения.
-    let mut sp = (stack_bottom + stack_len) & !0xF;
-    sp -= 8;
-    unsafe { ptr::write(sp as *mut usize, crate::thread_exit as *const () as usize) };
-    sp -= 8;
-    unsafe { ptr::write(sp as *mut usize, reset_entry) };
-
-    // Сброс контекста: нейрон стартует с чистого состояния процессора.
-    thread.context.rsp = sp;
-    thread.context.rbp = 0;
-    thread.context.rbx = 0;
-    thread.context.rdi = 0;
-    thread.context.rsi = 0;
-    thread.context.r12 = 0;
-    thread.context.r13 = 0;
-    thread.context.r14 = 0;
-    thread.context.r15 = 0;
-    thread.context.rflags = 0;
+    // Стартовый кадр: SS/RSP/RFLAGS/CS/RIP + 15 нулевых регистров,
+    // под RSP — адрес трамплина завершения. Тот же формат, что у
+    // `Thread::new` и что у кадра, оставшегося после реального прерывания.
+    thread.context.rsp = crate::scheduler::build_start_frame(thread.stack, reset_entry);
 
     thread.state = ThreadState::Ready;
     thread.last_pulse = ticks;

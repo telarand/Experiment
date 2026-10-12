@@ -3,6 +3,8 @@
 //! на основе «веса» (приоритета) каждого нейрона.
 
 use core::ptr;
+use core::sync::atomic::Ordering;
+
 use crate::ipc::NeuronId;
 
 /// Состояние потока исполнения
@@ -14,27 +16,31 @@ pub enum ThreadState {
     Terminated, // Завершен
 }
 
-/// Контекст потока
-/// Содержит все регистры, которые switch_context сохраняет и восстанавливает
-/// при переключении. rflags включён для сохранения IF (флага прерываний).
+/// Контекст нити для вытесняющего переключения (WP-3, шаг 3).
 ///
-/// Порядок полей = порядок сохранения в ассемблерном switch_context; смещения
-/// там захардкожены под эту раскладку (repr(C)):
-///   rsp=0 rbp=8 rbx=16 rdi=24 rsi=32 r12=40 r13=48 r14=56 r15=64 rflags=72.
-/// rdi/rsi нужны, потому что на цели Windows (MSVC ABI) они callee-saved.
+/// При переключении через ASM-трамплин полное состояние нити (15 GP-регистров
+/// + кадр `iretq`) сохраняется **на её собственном стеке**. От структуры
+/// требуется только один указатель — на младший слот этого блока:
+///
+/// ```text
+///   [rsp + 0]   r15          ← context.rsp указывает сюда
+///   [rsp + 8]   r14
+///   …
+///   [rsp + 112] rax
+///   [rsp + 120] RIP   } кадр iretq (кладётся процессором при прерывании
+///   [rsp + 128] CS    } или строится вручную для свежей нити)
+///   [rsp + 136] RFLAGS
+///   [rsp + 144] RSP
+///   [rsp + 152] SS
+/// ```
+///
+/// Унификация: кадр свежей нити (`build_start_frame`) и кадр, оставшийся
+/// после вытеснения, имеют **одинаковый формат**, поэтому кооперативная
+/// уступка (`int 0x40`) и вытеснение по таймеру идут через один трамплин.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadContext {
     pub rsp: usize,
-    pub rbp: usize,
-    pub rbx: usize,
-    pub rdi: usize,
-    pub rsi: usize,
-    pub r12: usize,
-    pub r13: usize,
-    pub r14: usize,
-    pub r15: usize,
-    pub rflags: usize,
 }
 
 /// Описание потока (Thread Control Block)
@@ -51,34 +57,11 @@ pub struct Thread {
 
 impl Thread {
     pub fn new(id: NeuronId, stack: &'static mut [u8], base_priority: u32, entry_point: usize) -> Self {
-        let stack_bottom = stack.as_ptr() as usize;
-        let stack_len = stack.len();
-
-        // Стартовый кадр потока. switch_context делает `mov rsp, [ctx.rsp]`
-        // и затем `ret`, выталкивающий адрес точки входа — поэтому entry_point
-        // должен лежать ровно по адресу context.rsp. Сверху кладётся адрес
-        // [`crate::thread_exit`]: когда сама задача отработает и сделает свой
-        // `ret`, управление уйдёт в трамплин завершения, а не в мусор стека.
-        let mut sp = (stack_bottom + stack_len) & !0xF;
-        sp -= 8;
-        unsafe { ptr::write(sp as *mut usize, crate::thread_exit as *const () as usize) };
-        sp -= 8;
-        unsafe { ptr::write(sp as *mut usize, entry_point) };
+        let context_rsp = build_start_frame(stack, entry_point);
 
         Self {
             id,
-            context: ThreadContext {
-                rsp: sp,
-                rbp: 0,
-                rbx: 0,
-                rdi: 0,
-                rsi: 0,
-                r12: 0,
-                r13: 0,
-                r14: 0,
-                r15: 0,
-                rflags: 0,
-            },
+            context: ThreadContext { rsp: context_rsp },
             state: ThreadState::Ready,
             priority: base_priority,
             base_priority,
@@ -87,6 +70,75 @@ impl Thread {
             entry_point,
         }
     }
+}
+
+/// Построить стартовый кадр нити на её стеке.
+///
+/// Трамплин восстанавливает нить как 15 `pop` + `iretq`, поэтому на стеке
+/// должен лежать именно такой кадр (младший адрес — первый `pop`):
+///
+/// ```text
+///   [низкие адреса]
+///     15 нулевых слотов регистров (r15 … rax)
+///     RIP = entry_point
+///     CS  = KERNEL_CS (сегмент OVMF, захватывается при init)
+///     RFLAGS = 0x202 (бит 1 всегда 1, IF=1 — нить стартует с прерываниями)
+///     RSP = top-8      (под этим адресом лежит трамплин завершения)
+///     SS  = KERNEL_SS
+///   [top-8]  thread_exit — «адрес возврата» точки входа
+/// ```
+///
+/// Возвращает указатель на первый (младший) регистровый слот — это значение
+/// попадает в [`ThreadContext::rsp`].
+///
+/// # Panics
+/// Не паникует: все записи идут в пределы стека, выделенного аллокатором.
+pub(crate) fn build_start_frame(stack: &mut [u8], entry_point: usize) -> usize {
+    let bottom = stack.as_ptr() as usize;
+    let len = stack.len();
+
+    // Вершина стека, выровненная по 16 (требование ABI для точки входа).
+    let mut sp = (bottom + len) & !0xF;
+
+    // «Адрес возврата» точки входа: когда задача отработает и сделает свой
+    // `ret`, управление уйдёт в трамплин завершения, а не в мусор стека.
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, crate::thread_exit as *const () as usize) };
+    let entry_rsp = sp;
+
+    // Кадр iretq, выкладываемый сверху вниз: SS, RSP, RFLAGS, CS, RIP.
+    // Сегменты — те самые, что выставлены прошивкой OVMF (захватываются в
+    // `interrupts::InterruptManager::init`); hardcoded 0x30/0x38 здесь
+    // стали бы бомбой при любой другой прошивке.
+    sp -= 8;
+    unsafe {
+        ptr::write(
+            sp as *mut usize,
+            crate::interrupts::KERNEL_SS.load(Ordering::Relaxed) as usize,
+        )
+    };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, entry_rsp) };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, 0x202) }; // RFLAGS: bit1=1, IF=1
+    sp -= 8;
+    unsafe {
+        ptr::write(
+            sp as *mut usize,
+            crate::interrupts::KERNEL_CS.load(Ordering::Relaxed) as usize,
+        )
+    };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, entry_point) };
+
+    // 15 нулевых регистровых слотов: pop идёт от r15 (младший адрес) к rax.
+    // Начальные значения регистров нити — нули.
+    for _ in 0..15 {
+        sp -= 8;
+        unsafe { ptr::write(sp as *mut usize, 0) };
+    }
+
+    sp
 }
 
 /// Основной планировщик «Лимбик»
@@ -102,20 +154,9 @@ pub struct LimbicScheduler {
 pub const MAIN_THREAD: usize = 4;
 
 /// Сохранённый контекст main(). Заполняется при первом же переключении
-/// (switch_context пишет в старый контекст) и используется для возврата
+/// (трамплин пишет указатель блока регистров) и используется для возврата
 /// в главную нить, когда готовых нейронов не осталось.
-pub static mut MAIN_CTX: ThreadContext = ThreadContext {
-    rsp: 0,
-    rbp: 0,
-    rbx: 0,
-    rdi: 0,
-    rsi: 0,
-    r12: 0,
-    r13: 0,
-    r14: 0,
-    r15: 0,
-    rflags: 0,
-};
+pub static mut MAIN_CTX: ThreadContext = ThreadContext { rsp: 0 };
 
 impl LimbicScheduler {
     pub const fn new() -> Self {
@@ -142,6 +183,14 @@ impl LimbicScheduler {
     pub fn wake_up(&mut self, id: NeuronId) {
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Ready;
+
+            // Нить могла завершиться через `thread_exit` — тогда её сохранённый
+            // контекст указывает на спин-лук за `int 0x40`, и возобновление
+            // оттуда уйдёт в вечный цикл. Перестраиваем стартовый кадр: нить
+            // начнёт заново с точки входа. Безопасно: целевая нить не
+            // выполняется (мы под локом SCHEDULER, а спящую нить никто не
+            // крутит — `timer_preempt` не вытесняет Sleeping).
+            thread.context.rsp = build_start_frame(thread.stack, thread.entry_point);
         }
     }
 
@@ -168,71 +217,94 @@ impl LimbicScheduler {
         best_thread
     }
 
-    /// Переключение контекста — один такт планировщика «Лимбик».
+    /// Уступить процессор — кооперативный путь, унифицированный с вытеснением
+    /// (WP-3, шаг 3).
     ///
-    /// Сохраняет текущее состояние процессора в контекст исполняемой нити
-    /// (или в [`MAIN_CTX`], если выполняется main), выбирает следующую нить
-    /// по приоритету и переключается на неё. Если готовых нейронов не
-    /// осталось, управление возвращается в главную нить.
+    /// Программное прерывание `int 0x40` идёт в тот же трамплин, что и тик
+    /// таймера: трамплин сохраняет полный контекст на стеке текущей нити и
+    /// вызывает [`timer_preempt`], которая выбирает следующую нить. Когда
+    /// готовых нейронов не остаётся, управление возвращается в главную нить —
+    /// то есть `schedule()` возвращается как полноценная функция.
     ///
-    /// Сама берёт лок `SCHEDULER`, но **отпускает его до `switch_context`**:
-    /// задача нейрона, которой нужен планировщик (`wake_up`/`sleep`), не
-    /// должна заблокироваться на локе, который держит переключатель.
-    /// Адреса контекстов валидны всё время жизни программы — планировщик
-    /// живёт в статическом `SCHEDULER` и не двигается.
+    /// # Safety
+    ///
+    /// Требует загруженной IDT с вектором 0x40 (см. `interrupts`).
     pub unsafe fn schedule() {
-        let mut old_ptr: *mut ThreadContext = core::ptr::null_mut();
-        let mut next_ctx: Option<ThreadContext> = None;
+        core::arch::asm!("int 0x40");
+    }
+}
 
-        {
-            let mut guard = crate::SCHEDULER.lock();
-            let sched = guard.as_mut().expect("scheduler not initialized");
-            sched.global_ticks += 1;
+/// Обработчик переключения контекста — вызывается ASM-трамплином (таймер или
+/// `int 0x40`) при выключенных прерываниях.
+///
+/// Сохраняет точку возобновления текущей нити (указатель блока регистров на
+/// её стеке), выбирает следующую нить по приоритету и возвращает указатель
+/// на её блок регистров. Трамплин делает `mov rsp, rax` и восстанавливает
+/// нить.
+///
+/// Если лок `SCHEDULER` занят (`try_lock`), переключения не происходит:
+/// вытеснять нить внутри критической секции (`stem::pulse`, `wake_up`,
+/// `sleep`) нельзя — попытка повторится на следующем тике. Это же спасает от
+/// дедлока: заблокированный лок не ждём, а уходим.
+///
+/// # Safety
+///
+/// Вызывается только из трамплина; прерывания в этот момент выключены.
+pub extern "C" fn timer_preempt(old_ptr: *mut usize) -> *mut usize {
+    let mut guard = match crate::SCHEDULER.try_lock() {
+        Some(g) => g,
+        None => return old_ptr,
+    };
+    let sched = match guard.as_mut() {
+        Some(s) => s,
+        None => return old_ptr,
+    };
 
-            // Куда сохранять текущий контекст: MAIN_CTX для main, своя
-            // структура — для нити. Сырой указатель обрывает borrow ещё до
-            // обращения к другим слотам ниже.
-            old_ptr = if sched.current_thread == MAIN_THREAD {
-                core::ptr::addr_of_mut!(MAIN_CTX)
-            } else {
-                let slot = sched
-                    .threads[sched.current_thread]
-                    .as_mut()
-                    .expect("current_thread points at an empty slot");
-                core::ptr::addr_of_mut!(slot.context)
-            };
+    sched.global_ticks += 1;
 
-            // Текущая нить уступает процессор: Ready + heartbeat + затухание
-            // повышенного приоритета. main уступать нечего — его контекст
-            // уже сохранён switch_context в MAIN_CTX.
-            if sched.current_thread != MAIN_THREAD {
-                if let Some(current) = sched.threads[sched.current_thread].as_mut() {
-                    current.state = ThreadState::Ready;
-                    current.last_pulse = sched.global_ticks;
+    // Точка возобновления текущей нити — блок сохранённых регистров на её
+    // стеке. Для main это MAIN_CTX, для нейрона — его собственный контекст.
+    if sched.current_thread == MAIN_THREAD {
+        // SAFETY: единственный писатель — трамплин под локом SCHEDULER.
+        unsafe { MAIN_CTX.rsp = old_ptr as usize };
+    } else if let Some(current) = sched.threads[sched.current_thread].as_mut() {
+        current.context.rsp = old_ptr as usize;
 
-                    if current.priority > current.base_priority {
-                        current.priority -= 1;
-                    }
-                }
-            }
-
-            if let Some(next_id) = sched.pick_next_thread() {
-                sched.current_thread = next_id;
-                if let Some(next_thread) = sched.threads[next_id].as_mut() {
-                    next_thread.state = ThreadState::Running;
-                }
-                next_ctx = Some(sched.threads[next_id].as_ref().unwrap().context);
-            } else if sched.current_thread != MAIN_THREAD {
-                // Готовых нейронов нет — возвращаемся в главную нить.
-                sched.current_thread = MAIN_THREAD;
-                next_ctx = Some(MAIN_CTX);
-            }
+        // Нить, вытесненную посреди выполнения, возвращаем в очередь. Sleeping
+        // не трогаем: нить сама ушла в сон (thread_exit / sleep). Безусловный
+        // `Ready` здесь означал, что завершившаяся нить с наивысшим приоритетом
+        // выбиралась обратно и iretq возвращал её в вечный спин-лук после
+        // `int 0x40` — main при этом голодал (диагностировано в QEMU).
+        if current.state == ThreadState::Running {
+            current.state = ThreadState::Ready;
         }
-
-        if let Some(next) = next_ctx {
-            if !old_ptr.is_null() {
-                crate::switch_context(old_ptr, &next);
-            }
+        current.last_pulse = sched.global_ticks;
+        if current.priority > current.base_priority {
+            current.priority -= 1;
         }
     }
+
+    // Следующая нить по приоритету. Если готовых нейронов нет — возвращаемся
+    // в главную нить (MAIN_CTX); если мы и так в main — остаёмся на месте.
+    let next_ptr: usize = match sched.pick_next_thread() {
+        Some(next_id) => {
+            sched.current_thread = next_id;
+            if let Some(next_thread) = sched.threads[next_id].as_mut() {
+                next_thread.state = ThreadState::Running;
+            }
+            sched.threads[next_id].as_ref().unwrap().context.rsp
+        }
+        None => {
+            if sched.current_thread == MAIN_THREAD {
+                old_ptr as usize
+            } else {
+                sched.current_thread = MAIN_THREAD;
+                // SAFETY: MAIN_CTX.rsp заполнен при первом уходе из main.
+                unsafe { MAIN_CTX.rsp }
+            }
+        }
+    };
+
+    drop(guard);
+    next_ptr as *mut usize
 }

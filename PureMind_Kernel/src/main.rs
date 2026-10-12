@@ -4,43 +4,100 @@
 
 use core::arch::global_asm;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Универсальный переключатель контекста (WP-3, шаг 3).
+//
+// Точка входа — аппаратное прерывание таймера (вектор 0x20) или программное
+// прерывание `int 0x40` (кооперативная уступка). В обоих случаях процессор
+// кладёт на стек ТЕКУЩЕЙ нити кадр iretq: [RIP][CS][RFLAGS][RSP][SS].
+//
+// Трамплин:
+//   1. сохраняет 15 GP-регистров на тот же стек (полный контекст —
+//      вытеснение может прийти в любой момент функции, caller-saved
+//      регистры тоже нужны);
+//   2. запоминает указатель блока в rbx и выравнивает стек для вызова
+//      Rust-функций (`and rsp, ~0xF`);
+//   3. для таймера: `on_timer_tick` (TICKS++ + EOI);
+//   4. вызывает `timer_preempt(old_ptr)` — она возвращает указатель блока
+//      следующей нити;
+//   5. `mov rsp, rax` — переключение стека, и `pop` + `iretq` в новую нить.
+//
+// Кадр свежей нити строит `scheduler::build_start_frame` — формат тот же,
+// что и оставшийся после реального прерывания. Поэтому кооперативный и
+// вытесняющий пути — один механизм.
+//
+// ⚠️ Цель x86_64-unknown-uefi на Windows — MSVC ABI: первый аргумент идёт в
+// rcx, возврат — в rax. Аргументы читает сам ассемблер, путаница с SysV
+// (rdi/rsi) гарантированно роняла ядро (см. CONTEXT §4).
+// ─────────────────────────────────────────────────────────────────────────────
 global_asm!(
     ".section .text",
-    ".global switch_context",
-    "switch_context:",
-    "    // Цель x86_64-unknown-uefi на Windows компилируется под MSVC ABI:",
-    "    // целочисленные аргументы идут в rcx, rdx (не rdi/rsi, как в SysV).",
-    "    // rcx = указатель на старый ThreadContext, rdx = на новый.",
-    "    //",
-    "    // Сохраняем флаги процессора (включая IF) — критично для UEFI.",
-    "    pushfq",
-    "    pop rax",
-    "    // Сохраняем callee-saved регистры MSVC ABI в старый контекст",
-    "    // (rdi/rsi — callee-saved на Windows, их тоже надо тащить).",
-    "    mov [rcx + 8], rbp",
-    "    mov [rcx + 16], rbx",
-    "    mov [rcx + 24], rdi",
-    "    mov [rcx + 32], rsi",
-    "    mov [rcx + 40], r12",
-    "    mov [rcx + 48], r13",
-    "    mov [rcx + 56], r14",
-    "    mov [rcx + 64], r15",
-    "    mov [rcx + 72], rax",   // rflags
-    "    mov [rcx], rsp",
-    "    // Загружаем регистры из нового контекста",
-    "    mov rsp, [rdx]",
-    "    mov rbp, [rdx + 8]",
-    "    mov rbx, [rdx + 16]",
-    "    mov rdi, [rdx + 24]",
-    "    mov rsi, [rdx + 32]",
-    "    mov r12, [rdx + 40]",
-    "    mov r13, [rdx + 48]",
-    "    mov r14, [rdx + 56]",
-    "    mov r15, [rdx + 64]",
-    "    mov rax, [rdx + 72]",   // rflags
+    ".global timer_handler_asm",
+    "timer_handler_asm:",
     "    push rax",
-    "    popfq",
-    "    ret"
+    "    push rcx",
+    "    push rdx",
+    "    push rbp",
+    "    push rbx",
+    "    push rdi",
+    "    push rsi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rbx, rsp",          // rbx → блок сохранённых регистров
+    "    and rsp, ~0xF",         // выравнивание стека под вызов Rust
+    "    call {tick}",           // TICKS++ + EOI (только для аппаратного тика)
+    "    jmp preempt_common",
+
+    ".global yield_handler_asm",
+    "yield_handler_asm:",
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rbp",
+    "    push rbx",
+    "    push rdi",
+    "    push rsi",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rbx, rsp",
+    "    and rsp, ~0xF",
+    // Программное прерывание: EOI не нужен — прерывание не аппаратное.
+    "    jmp preempt_common",
+
+    "preempt_common:",
+    "    mov rcx, rbx",          // MSVC ABI: первый аргумент — rcx
+    "    call {preempt}",        // → rax = указатель блока новой нити
+    "    mov rsp, rax",          // переключение стека на новую нить
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rsi",
+    "    pop rdi",
+    "    pop rbx",
+    "    pop rbp",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    iretq",
+    tick = sym crate::interrupts::on_timer_tick,
+    preempt = sym crate::scheduler::timer_preempt,
 );
 
 mod ipc;
@@ -53,10 +110,6 @@ use uefi::prelude::*;
 use core::fmt::Write;
 use crate::ipc::{SynapseDispatcher, SynapseMessage, SignalType, SynapseWeight};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
-
-extern "C" {
-    fn switch_context(old: *mut crate::scheduler::ThreadContext, new: *const crate::scheduler::ThreadContext);
-}
 
 // Глобальный планировщик и диспетчер для доступа из задач.
 // spin::Mutex вместо static mut: безопасно при вытеснении (нет UB через &mut static).
@@ -80,63 +133,49 @@ pub extern "C" fn noop_task() {
 ///
 /// Любая задача (`stem_task`, `thalamus_task`, ...) — обычная функция: отработав,
 /// она делает `ret`. Адрес этого трамплина лежит на стеке нейрона прямо под
-/// точкой входа (см. `Thread::new`), поэтому `ret` из задачи приходит сюда,
-/// а не в мусор стека.
+/// точкой входа (см. `scheduler::build_start_frame`), поэтому `ret` из задачи
+/// приходит сюда, а не в мусор стека.
 ///
-/// Переводит нить в `Sleeping` (ее поднимет watchdog Ствола, когда придёт
-/// время — так получается ритм «пульс → отдых → рестарт»), выбирает следующую
-/// готовую нить и переключается на неё. Если готовых нейронов не осталось,
-/// управление возвращается в главную нить.
+/// Переводит нить в `Sleeping` (её поднимет watchdog Ствола, когда придёт
+/// время — так получается ритм «пульс → отдых → рестарт»), а затем уступает
+/// процессор через тот же трамплин, что и вытеснение — `int 0x40`. Это
+/// объединение обязательно: другая нить может быть вытеснена, и её контекст
+/// лежит на стеке в формате кадра `iretq`, а не в старом `switch_context`.
 ///
-/// Лок `SCHEDULER` отпускается до `switch_context` по той же причине, что и в
-/// `LimbicScheduler::schedule`: задачи нейронов сами берут этот лок.
+/// Лок `SCHEDULER` отпускается до `int 0x40` — иначе `try_lock` внутри
+/// `timer_preempt` провалится и нить вернётся в вечный цикл ниже.
 pub extern "C" fn thread_exit() {
-    unsafe {
-        // Идентификатор только что отработавшей нити и её контекст — в него
-        // switch_context сложит текущие регистры (нить засыпает, содержимое
-        // всё равно будет сброшено при рестарте).
-        let mut scratch: *mut crate::scheduler::ThreadContext = core::ptr::null_mut();
-        let mut next_ctx: Option<crate::scheduler::ThreadContext> = None;
-
-        {
-            let mut guard = SCHEDULER.lock();
-            let sched = guard.as_mut().expect("scheduler not initialized");
+    {
+        let mut guard = SCHEDULER.lock();
+        if let Some(sched) = guard.as_mut() {
             let exiting = sched.current_thread;
-
             if exiting != crate::scheduler::MAIN_THREAD {
                 if let Some(t) = sched.threads[exiting].as_mut() {
                     t.state = ThreadState::Sleeping;
                     t.last_pulse = sched.global_ticks;
-                }
-                scratch = core::ptr::addr_of_mut!(
-                    sched.threads[exiting].as_mut().unwrap().context
-                );
-            }
 
-            match sched.pick_next_thread() {
-                Some(nid) => {
-                    sched.current_thread = nid;
-                    if let Some(nt) = sched.threads[nid].as_mut() {
-                        nt.state = ThreadState::Running;
-                    }
-                    next_ctx = Some(sched.threads[nid].as_ref().unwrap().context);
-                }
-                None => {
-                    sched.current_thread = crate::scheduler::MAIN_THREAD;
-                    next_ctx = Some(crate::scheduler::MAIN_CTX);
+                    // Сохранённый контекст нити указывает на спин-лук прямо за
+                    // `int 0x40` — точку, из которой нельзя возобновлять. Если
+                    // кого-то разбудит эту нить, кадр перестраивается в
+                    // `wake_up` (это безопасно — целевая нить не выполняется).
+                    // Здесь тот же вызов был бы багом: `build_start_frame`
+                    // пишет в top-168..top-8 — прямо поверх кадра `thread_exit`,
+                    // затирая мьютекс-гард и локалы.
                 }
             }
         }
+    }
 
-        if let Some(next) = next_ctx {
-            if !scratch.is_null() {
-                crate::switch_context(scratch, &next);
-            }
-        }
-        // Сюда switch_context вернуться не должен: он переключает стек.
-        loop {
-            core::hint::spin_loop();
-        }
+    // Уступаем процессор через унифицированный трамплин (вектор 0x40).
+    // SAFETY: IDT загружена, вектор 0x40 ведёт в yield_handler_asm.
+    unsafe {
+        core::arch::asm!("int 0x40");
+    }
+
+    // Сюда управление не вернётся: трамплин переключает стек на другую нить.
+    // Точка возврата в этой нити будет перестроена при рефлекторном рестарте.
+    loop {
+        core::hint::spin_loop();
     }
 }
 
@@ -238,23 +277,40 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
 
-        // Запускаем серию импульсов для имитации обучения
+        // WP-3 шаг 3: прерывания и таймер включаем ДО петли обучения.
+        // С этого момента любая нить может быть вытеснена в любой точке —
+        // механизм переключения един для кооперативного и вытесняющего путей.
+        let apic_base = unsafe { crate::interrupts::rdmsr_pub(0x1B) };
+        let _ = stdout.write_fmt(format_args!(
+            "APIC_BASE = {:#x} (EXTD={}), CS={:#x} SS={:#x}\r\n",
+            apic_base,
+            apic_base & (1 << 10) != 0,
+            crate::interrupts::KERNEL_CS.load(core::sync::atomic::Ordering::Relaxed),
+            crate::interrupts::KERNEL_SS.load(core::sync::atomic::Ordering::Relaxed),
+        ));
+        crate::interrupts::InterruptManager::enable();
+        crate::interrupts::InterruptManager::setup_timer();
+        let _ = stdout.write_fmt(format_args!(
+            "Interrupts + LAPIC timer active (vec 0x20, preemptive scheduling).\r\n"
+        ));
+
+        // Фаза 1 — контур обучения: импульс Ствола + кооперативная уступка
+        // (int 0x40). Таймер тоже работает, так что переключение смешанное.
         for i in 0..10 {
             let _ = stdout.write_fmt(format_args!("Pulse iteration {}: \r\n", i));
-            // unsafe: schedule() вызывает switch_context — ручное переключение контекста
-            unsafe {
-                // Ствол: рассылка LifePulse + watchdog (рефлекторный рестарт упавших
-                // нейронов). Оба глобала лочатся в своём блоке, чтобы schedule()
-                // ниже не вызывался под чужим локом.
-                {
-                    let mut sched_guard = SCHEDULER.lock();
-                    let mut disp_guard = DISPATCHER.lock();
-                    if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
-                        crate::stem::pulse(s, d, &mut *stdout);
-                    }
+            // Ствол: рассылка LifePulse + watchdog (рефлекторный рестарт упавших
+            // нейронов). Оба глобала лочатся в своём блоке, чтобы schedule()
+            // ниже не вызывался под чужим локом.
+            {
+                let mut sched_guard = SCHEDULER.lock();
+                let mut disp_guard = DISPATCHER.lock();
+                if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
+                    crate::stem::pulse(s, d, &mut *stdout);
                 }
-                // Переключение на нейроны. schedule() сам берёт и отпускает
-                // лок SCHEDULER — вызываем его без захваченного лока.
+            }
+            // Переключение на нейроны. schedule() — это int 0x40, трамплин
+            // сам берёт лок SCHEDULER — вызываем без захваченного лока.
+            unsafe {
                 crate::scheduler::LimbicScheduler::schedule();
             }
         }
@@ -271,61 +327,48 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             w01, w12
         ));
 
+        // Фаза 2 — чистое вытеснение. main НЕ вызывает schedule(): единственный
+        // способ для нейронов выполниться — быть переключёнными тиком таймера.
+        // Главный критерий успеха WP-3.
+        let _ = stdout.write_fmt(format_args!(
+            "Preemption phase: main holds no yield, timer drives neurons.\r\n"
+        ));
+        for _wait in 0..15 {
+            let mut spin = 0u64;
+            while spin < 2_000_000 {
+                core::hint::spin_loop();
+                spin += 1;
+            }
+            // Импульс Ствола (watchdog + LifePulse) — под локами, поэтому
+            // вытеснение в этот момент невозможно; между итерациями — возможно.
+            {
+                let mut sched_guard = SCHEDULER.lock();
+                let mut disp_guard = DISPATCHER.lock();
+                if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
+                    crate::stem::pulse(s, d, &mut *stdout);
+                }
+            }
+            let _ = stdout.write_fmt(format_args!(
+                "ticks = {}\r\n",
+                crate::interrupts::ticks(),
+            ));
+        }
+
+        // Вытеснение сработало, если веса продолжили расти и после того,
+        // как main перестал уступать процессор.
+        let (w01b, w12b) = {
+            let syn = SYNAPSES.lock();
+            (syn[0].weight, syn[1].weight)
+        };
+        let _ = stdout.write_fmt(format_args!(
+            "Preemption test complete. Synapse weights: stem->thalamus={}, thalamus->cortex={}\r\n",
+            w01b, w12b
+        ));
+
     let _ = stdout.write_fmt(format_args!("Plasticity Test Finished.\r\n"));
 
-    // WP-3 шаг 1-2: включаем прерывания. Если гипотеза research spike верна,
-    // ядро не падает (полная IDT, all-present). Затем выводим счётчик тиков
-    // таймера — он должен расти.
-    //
-    // Диагностика LAPIC: APIC_BASE (MSR 0x1B) + timer registers (MMIO).
-    let apic_base = unsafe { crate::interrupts::rdmsr_pub(0x1B) };
-    let _ = stdout.write_fmt(format_args!(
-        "APIC_BASE = {:#x} (EXTD={})\r\n",
-        apic_base,
-        apic_base & (1 << 10) != 0
-    ));
-    crate::interrupts::InterruptManager::enable();
-    let _ = stdout.write_fmt(format_args!("Interrupts enabled. Waiting for timer ticks...\r\n"));
-    // OVMF оставил LAPIC-таймер замаскированным (LVT=0x30005: vec=0x05,
-    // mask=1, IC=0xFFFFFFFF) — тик не доставляется. Перепрограммируем
-    // на вектор 0x20, periodic, unmasked.
-    crate::interrupts::InterruptManager::setup_timer();
-    let _ = stdout.write_fmt(format_args!("LAPIC timer programmed (vec 0x20, periodic).\r\n"));
-    // Диагностика доставки: почему тик не приходит? Снимем ключевые
-    // регистры LAPIC: SVR (bit 8 = global enable), TPR (порог приоритета),
-    // LVT timer (vector + mask + mode), divide, initial count.
-    {
-        let svr = unsafe { crate::interrupts::read_lapic32(0xF0) };
-        let tpr = unsafe { crate::interrupts::read_lapic32(0x80) };
-        let lvt = unsafe { crate::interrupts::read_lapic32(0x320) };
-        let div = unsafe { crate::interrupts::read_lapic32(0x3E0) };
-        let init_cnt = unsafe { crate::interrupts::read_lapic32(0x380) };
-        let _ = stdout.write_fmt(format_args!(
-            "LAPIC: SVR={:#x} (EN={}) TPR={:#x} LVT={:#x} (vec={:#x} mask={}) DIV={:#x} IC={:#x}\r\n",
-            svr, svr & (1 << 8) != 0, tpr, lvt, lvt & 0xFF, lvt & (1 << 16) != 0, div, init_cnt
-        ));
-    }
-    // LAPIC-таймер OVMF считает медленнее ожидаемых 10 мс — ждём подольше:
-    // 15 итераций по ~2M циклов ожидания.
-    for _wait in 0..15 {
-        let mut spin = 0u64;
-        while spin < 2_000_000 {
-            core::hint::spin_loop();
-            spin += 1;
-        }
-        // Состояние LAPIC-таймера: current count (0xFEE00390) и IRR вектора 0x20.
-        let lapic_cur = unsafe { crate::interrupts::read_lapic32(0x390) };
-        let irr_vec32 = unsafe { crate::interrupts::read_lapic32(0x200 + (0x20 / 32) * 0x10) };
-        // ISR вектора 0x20 (0x100): если бит залип — EOI не отработал.
-        let isr_vec32 = unsafe { crate::interrupts::read_lapic32(0x100 + (0x20 / 32) * 0x10) };
-        let _ = stdout.write_fmt(format_args!(
-            "ticks = {}, lapic_cur = {:#x}, irr32 = {:#x}, isr32 = {:#x}\r\n",
-            crate::interrupts::ticks(),
-            lapic_cur,
-            irr_vec32,
-            isr_vec32
-        ));
-    }
-
+    // Главная нить завершила обучение. Нейроны продолжают жить по тикам
+    // таймера и watchdog'у Ствола — но Stem pulse больше некому вызывать,
+    // поэтому система плавно затухает. Ядро не падает — это и есть успех.
     loop {}
 }
