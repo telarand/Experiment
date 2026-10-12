@@ -138,28 +138,33 @@ pub fn check_watchdog(scheduler: &mut LimbicScheduler, writer: &mut impl Write) 
 /// продолжило работу даже после отказа (зависания, переполнения стека).
 ///
 /// Имитирует старт потока с чистого листа:
-///   - стек сбрасывается, на вершину кладётся адрес возврата — `noop_task`
-///     (нейрон переводится в безопасный холостой режим, а не перезапускает
-///     потенциально сломанную задачу);
+///   - стек сбрасывается и выкладывается стартовым кадром как в
+///     `Thread::new`: точка входа нейрона + трамплин `thread_exit` сверху;
 ///   - контекст обнуляется (`rflags: 0` и все регистры в 0);
 ///   - поток переходит в `Ready`, обновляется `last_pulse`,
 ///     приоритет возвращается к базовому.
 ///
+/// Перезапуск идёт на реальную точку входа нейрона, а не в холостой режим:
+/// после рестарта нейрон должен снова выполнить свою функцию и затем
+/// корректно уснуть через `thread_exit` (так и живёт ритм «пульс → отдых →
+/// рестарт»). Уйти в `noop_task` нельзя — это бесконечный цикл, который
+/// никогда не вернёт управление планировщику.
+///
 /// Правила из CONTEXT §5/§6 (соблюдены):
 ///   - рестарт-кадр выровнен так, что итоговое смещение стека кратно 16;
-///   - кастинг точки входа — `noop_task as *const () as usize`;
 ///   - `rflags: 0` — флаг IF выключен (прерывания всё ещё отключены до WP-3).
 pub fn restart_neuron(thread: &mut Thread, ticks: u64) {
-    // Унифицированный рестарт-каст функции к адресу (техдолг №2 закрыт в WP-0).
-    let reset_entry = crate::noop_task as *const () as usize;
-
+    // Реальная точка входа нейрона: рестарт повторяет его функцию.
+    let reset_entry = thread.entry_point;
     let stack_bottom = thread.stack.as_ptr() as usize;
     let stack_len = thread.stack.len();
 
-    // Рестарт-кадр: вершина стека выравнивается по 16 байт, затем кладётся
-    // адрес возврата — так, чтобы `switch_context` через `ret` прыгнул в
-    // `noop_task` с корректно выровненным стеком.
+    // Рестарт-кадр, идентичный Thread::new: switch_context делает
+    // `mov rsp, [ctx.rsp]; ret` — выталкивает точку входа, а её `ret`
+    // уходит в трамплин завершения.
     let mut sp = (stack_bottom + stack_len) & !0xF;
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, crate::thread_exit as *const () as usize) };
     sp -= 8;
     unsafe { ptr::write(sp as *mut usize, reset_entry) };
 
@@ -167,13 +172,14 @@ pub fn restart_neuron(thread: &mut Thread, ticks: u64) {
     thread.context.rsp = sp;
     thread.context.rbp = 0;
     thread.context.rbx = 0;
+    thread.context.rdi = 0;
+    thread.context.rsi = 0;
     thread.context.r12 = 0;
     thread.context.r13 = 0;
     thread.context.r14 = 0;
     thread.context.r15 = 0;
     thread.context.rflags = 0;
 
-    thread.entry_point = reset_entry;
     thread.state = ThreadState::Ready;
     thread.last_pulse = ticks;
     thread.priority = thread.base_priority;

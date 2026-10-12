@@ -8,27 +8,36 @@ global_asm!(
     ".section .text",
     ".global switch_context",
     "switch_context:",
-    "    // Сохраняем флаги процессора (включая IF) — критично для UEFI",
+    "    // Цель x86_64-unknown-uefi на Windows компилируется под MSVC ABI:",
+    "    // целочисленные аргументы идут в rcx, rdx (не rdi/rsi, как в SysV).",
+    "    // rcx = указатель на старый ThreadContext, rdx = на новый.",
+    "    //",
+    "    // Сохраняем флаги процессора (включая IF) — критично для UEFI.",
     "    pushfq",
     "    pop rax",
-    "    // Сохраняем регистры в структуру (rdi - указатель на старый контекст)",
-    "    mov [rdi + 8], rbp",
-    "    mov [rdi + 16], rbx",
-    "    mov [rdi + 24], r12",
-    "    mov [rdi + 32], r13",
-    "    mov [rdi + 40], r14",
-    "    mov [rdi + 48], r15",
-    "    mov [rdi + 56], rax",   // rflags
-    "    mov [rdi], rsp",
-    "    // Загружаем регистры из структуры (rsi - указатель на новый контекст)",
-    "    mov rsp, [rsi]",
-    "    mov rbp, [rsi + 8]",
-    "    mov rbx, [rsi + 16]",
-    "    mov r12, [rsi + 24]",
-    "    mov r13, [rsi + 32]",
-    "    mov r14, [rsi + 40]",
-    "    mov r15, [rsi + 48]",
-    "    mov rax, [rsi + 56]",   // rflags
+    "    // Сохраняем callee-saved регистры MSVC ABI в старый контекст",
+    "    // (rdi/rsi — callee-saved на Windows, их тоже надо тащить).",
+    "    mov [rcx + 8], rbp",
+    "    mov [rcx + 16], rbx",
+    "    mov [rcx + 24], rdi",
+    "    mov [rcx + 32], rsi",
+    "    mov [rcx + 40], r12",
+    "    mov [rcx + 48], r13",
+    "    mov [rcx + 56], r14",
+    "    mov [rcx + 64], r15",
+    "    mov [rcx + 72], rax",   // rflags
+    "    mov [rcx], rsp",
+    "    // Загружаем регистры из нового контекста",
+    "    mov rsp, [rdx]",
+    "    mov rbp, [rdx + 8]",
+    "    mov rbx, [rdx + 16]",
+    "    mov rdi, [rdx + 24]",
+    "    mov rsi, [rdx + 32]",
+    "    mov r12, [rdx + 40]",
+    "    mov r13, [rdx + 48]",
+    "    mov r14, [rdx + 56]",
+    "    mov r15, [rdx + 64]",
+    "    mov rax, [rdx + 72]",   // rflags
     "    push rax",
     "    popfq",
     "    ret"
@@ -46,7 +55,7 @@ use crate::ipc::{SynapseDispatcher, SynapseMessage, SignalType, SynapseWeight};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
 
 extern "C" {
-    fn switch_context(old_rsp: *mut usize, new_rsp: *const crate::scheduler::ThreadContext);
+    fn switch_context(old: *mut crate::scheduler::ThreadContext, new: *const crate::scheduler::ThreadContext);
 }
 
 // Глобальный планировщик и диспетчер для доступа из задач.
@@ -64,6 +73,70 @@ static SYNAPSES: spin::Mutex<[SynapseWeight; 4]> = spin::Mutex::new([
 pub extern "C" fn noop_task() {
     loop {
         core::hint::spin_loop();
+    }
+}
+
+/// Трамплин завершения задачи нейрона.
+///
+/// Любая задача (`stem_task`, `thalamus_task`, ...) — обычная функция: отработав,
+/// она делает `ret`. Адрес этого трамплина лежит на стеке нейрона прямо под
+/// точкой входа (см. `Thread::new`), поэтому `ret` из задачи приходит сюда,
+/// а не в мусор стека.
+///
+/// Переводит нить в `Sleeping` (ее поднимет watchdog Ствола, когда придёт
+/// время — так получается ритм «пульс → отдых → рестарт»), выбирает следующую
+/// готовую нить и переключается на неё. Если готовых нейронов не осталось,
+/// управление возвращается в главную нить.
+///
+/// Лок `SCHEDULER` отпускается до `switch_context` по той же причине, что и в
+/// `LimbicScheduler::schedule`: задачи нейронов сами берут этот лок.
+pub extern "C" fn thread_exit() {
+    unsafe {
+        // Идентификатор только что отработавшей нити и её контекст — в него
+        // switch_context сложит текущие регистры (нить засыпает, содержимое
+        // всё равно будет сброшено при рестарте).
+        let mut scratch: *mut crate::scheduler::ThreadContext = core::ptr::null_mut();
+        let mut next_ctx: Option<crate::scheduler::ThreadContext> = None;
+
+        {
+            let mut guard = SCHEDULER.lock();
+            let sched = guard.as_mut().expect("scheduler not initialized");
+            let exiting = sched.current_thread;
+
+            if exiting != crate::scheduler::MAIN_THREAD {
+                if let Some(t) = sched.threads[exiting].as_mut() {
+                    t.state = ThreadState::Sleeping;
+                    t.last_pulse = sched.global_ticks;
+                }
+                scratch = core::ptr::addr_of_mut!(
+                    sched.threads[exiting].as_mut().unwrap().context
+                );
+            }
+
+            match sched.pick_next_thread() {
+                Some(nid) => {
+                    sched.current_thread = nid;
+                    if let Some(nt) = sched.threads[nid].as_mut() {
+                        nt.state = ThreadState::Running;
+                    }
+                    next_ctx = Some(sched.threads[nid].as_ref().unwrap().context);
+                }
+                None => {
+                    sched.current_thread = crate::scheduler::MAIN_THREAD;
+                    next_ctx = Some(crate::scheduler::MAIN_CTX);
+                }
+            }
+        }
+
+        if let Some(next) = next_ctx {
+            if !scratch.is_null() {
+                crate::switch_context(scratch, &next);
+            }
+        }
+        // Сюда switch_context вернуться не должен: он переключает стек.
+        loop {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -163,7 +236,6 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         *SCHEDULER.lock() = Some(sched);
 
-        let mut current_rsp = 0usize;
         let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
 
         // Запускаем серию импульсов для имитации обучения
@@ -181,13 +253,23 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         crate::stem::pulse(s, d, &mut *stdout);
                     }
                 }
-                if let Some(s) = SCHEDULER.lock().as_mut() {
-                    s.schedule(&mut current_rsp);
-                }
+                // Переключение на нейроны. schedule() сам берёт и отпускает
+                // лок SCHEDULER — вызываем его без захваченного лока.
+                crate::scheduler::LimbicScheduler::schedule();
             }
         }
 
-        let _ = stdout.write_fmt(format_args!("Learning test complete. Returned to main.\r\n"));
+        // Если нейроны действительно выполнялись, таламус и кора укрепили
+        // свои синапсы — это видимая проверка того, что переключение
+        // контекста работает, а не просто крутится главная нить.
+        let (w01, w12) = {
+            let syn = SYNAPSES.lock();
+            (syn[0].weight, syn[1].weight)
+        };
+        let _ = stdout.write_fmt(format_args!(
+            "Learning test complete. Synapse weights: stem->thalamus={}, thalamus->cortex={}\r\n",
+            w01, w12
+        ));
 
     let _ = stdout.write_fmt(format_args!("Plasticity Test Finished.\r\n"));
 
