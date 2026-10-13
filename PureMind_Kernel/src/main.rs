@@ -117,11 +117,19 @@ use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
 static SCHEDULER: spin::Mutex<Option<LimbicScheduler>> = spin::Mutex::new(None);
 static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(None);
 // Память синапсов (связи между отделами)
-static SYNAPSES: spin::Mutex<[SynapseWeight; 4]> = spin::Mutex::new([
-    SynapseWeight::new(0, 1), // Ствол -> Таламус
-    SynapseWeight::new(1, 2), // Таламус -> Кора
-    SynapseWeight::new(3, 1), // WP-5: Сенсор -> Таламус (сенсорный путь)
-    SynapseWeight::new(1, 2), // WP-5: Таламус -> Кора (сенсорный путь)
+// WP-9: каждый орган чувств имеет **свой** сенсорный путь — пара
+// «орган→Таламус» + «Таламус→Кора». Таламус маршрутизирует по source_id
+// входящего Data-сообщения (3=COM1, 4=клавиатура, 5=диск), Кора — по
+// payload[1] гейта. Так Кора видит, какой именно орган сработал.
+static SYNAPSES: spin::Mutex<[SynapseWeight; 8]> = spin::Mutex::new([
+    SynapseWeight::new(0, 1), // [0] Ствол -> Таламус
+    SynapseWeight::new(1, 2), // [1] Таламус -> Кора (heartbeat)
+    SynapseWeight::new(3, 1), // [2] WP-5: COM1-сенсор -> Таламус
+    SynapseWeight::new(1, 2), // [3] WP-5: Таламус -> Кора (COM1-путь)
+    SynapseWeight::new(4, 1), // [4] WP-9: Клавиатура -> Таламус
+    SynapseWeight::new(1, 2), // [5] WP-9: Таламус -> Кора (kbd-путь)
+    SynapseWeight::new(5, 1), // [6] WP-9: Диск -> Таламус
+    SynapseWeight::new(1, 2), // [7] WP-9: Таламус -> Кора (disk-путь)
 ]);
 
 pub extern "C" fn noop_task() {
@@ -257,10 +265,23 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                     SignalType::LifePulse => {
                         // Импульс жизни от Ствола: укрепляем синапс
                         // Ствол→Таламус и открываем гейт в Кору.
-                        let dynamic_priority = {
-                            let mut syn = SYNAPSES.lock();
+                        // ⚠️ Укрепление — best-effort: нейрон **не ждёт**
+                        // лок SYNAPSES, а пропускает один такт обучения,
+                        // если мьютекс занят. Таймер защищает от вытеснения
+                        // только SCHEDULER (try_lock в timer_preempt), а
+                        // SYNAPSES — нет: главную нить можно вытеснить прямо
+                        // внутри её `SYNAPSES.lock()`. При этом main не лежит
+                        // в массиве `threads` — `pick_next_thread` не видит
+                        // его, и крутящийся в `lock()` нейрон навсегда морит
+                        // main голодом, пока тот держит синапсы (круговой
+                        // deadlock; диагностировано в QEMU на WP-9). Гейт в
+                        // Кору уходит в любом случае — контур не ломается,
+                        // обучение отстаёт на один такт.
+                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
                             syn[0].strengthen();
                             10 + syn[0].weight
+                        } else {
+                            10
                         };
                         if let Some(s) = SCHEDULER.lock().as_mut() {
                             s.wake_up(2);
@@ -271,27 +292,43 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
                     }
                     SignalType::Data => {
-                        // Сенсорный ввод от органа чувств (нейрон 3).
-                        // Таламус — фильтр на пути в Кору: укрепляем сенсорный
-                        // синапс и перенаправляем сигнал в Кору как SensoryGate
-                        // с динамическим приоритетом. Кора отличит его от
-                        // heartbeat-гейта по типу сигнала и укрепит **другой**
-                        // синапс — так видно, что сигнал реально прошёл контур.
-                        //
-                        // Подавление шума: пустая посылка (нет байта) — drop.
+                        // Сенсорный ввод от органа чувств. WP-9: Таламус
+                        // **различает источники** — каждый орган чувств имеет
+                        // свой сенсорный путь (своя пара синапсов). Маршрутизация
+                        // — по `msg.source_id`: 3=COM1, 4=клавиатура, 5=диск.
+                        // Кора отличит гейт от heartbeat по типу сигнала и
+                        // укрепит синапс именно того органа, который сработал
+                        // (id органа передаём в `payload[1]`), а орган,
+                        // передавший нулевой байт, отбрасываем как шум.
                         if msg.payload[0] == 0 {
                             continue;
                         }
-                        let dynamic_priority = {
-                            let mut syn = SYNAPSES.lock();
-                            syn[2].strengthen();
-                            10 + syn[2].weight
+                        // Индекс сенсорного синапса «орган→Таламус» для
+                        // конкретного органа (Кора выберет свой синапс сама —
+                        // по id органа в `payload[1]` гейта).
+                        let sens_syn = match msg.source_id {
+                            crate::sensors::SENSOR_NEURON_ID => 2, // COM1
+                            crate::sensors::KBD_NEURON_ID => 4,    // PS/2
+                            crate::sensors::DISK_NEURON_ID => 6,   // ATA PIO
+                            _ => continue, // неизвестный орган — шум, drop
+                        };
+                        // Best-effort: то же правило, что и для LifePulse —
+                        // нейрон не ждёт SYNAPSES (подробности в комментарии
+                        // ветки LifePulse выше).
+                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[sens_syn].strengthen();
+                            10 + syn[sens_syn].weight
+                        } else {
+                            10
                         };
                         if let Some(s) = SCHEDULER.lock().as_mut() {
                             s.wake_up(2);
                         }
                         let mut payload = [0u8; 32];
                         payload[0] = msg.payload[0];
+                        // WP-9: идентификатор органа-источника для Коры —
+                        // по нему Кора выбирает, какой синапс укрепить.
+                        payload[1] = msg.source_id as u8;
                         let gate_msg = SynapseMessage::new(
                             1, 2, SignalType::SensoryGate, dynamic_priority, payload,
                         );
@@ -320,12 +357,29 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 match msg.signal_type {
                     SignalType::ThalamicGate => {
                         // ОБУЧЕНИЕ: Укрепляем синапс Таламус -> Кора
-                        SYNAPSES.lock()[1].strengthen();
+                        // Best-effort: нейрон не ждёт лок SYNAPSES —
+                        // main, вытесненный внутри своего `SYNAPSES.lock()`,
+                        // никогда не получил бы процессор обратно (его нет
+                        // среди кандидатов `pick_next_thread`), пока Кора
+                        // крутится в lock() (WP-9, диагностировано в QEMU).
+                        if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[1].strengthen();
+                        }
                     }
                     SignalType::SensoryGate => {
                         // WP-5: сенсорный сигнал прошёл фильтр Таламуса.
-                        // Укрепляем сенсорный синапс — отдельный от heartbeat.
-                        SYNAPSES.lock()[3].strengthen();
+                        // WP-9: Таламус пометил гейт id органа-источника
+                        // (`payload[1]`) — Кора укрепляет синапс **того**
+                        // органа, который сработал, а не общий сенсорный путь.
+                        let gate_syn = match msg.payload[1] {
+                            3 => 3, // COM1 (SENSOR_NEURON_ID)
+                            4 => 5, // PS/2 (KBD_NEURON_ID)
+                            5 => 7, // ATA PIO (DISK_NEURON_ID)
+                            _ => 3, // fallback: COM1-путь (не должно быть)
+                        };
+                        if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[gate_syn].strengthen();
+                        }
                     }
                     _ => {}
                 }
@@ -541,8 +595,11 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // росте — тот же принцип, что у COM1/kbd-счётчиков).
     let mut last_sectors = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
-    // Печать только при росте: так видна реакция контура на ввод.
-    let mut last_sensory = (1u32, 1u32);
+    // WP-9: сенсорных путей теперь три — по одному на орган чувств
+    // (COM1/kbd/disk), каждый — пара синапсов. Печать только при росте
+    // любого из них: так видна реакция контура на ввод и видно, **какой**
+    // орган сработал (его путь укрепляется отдельно от остальных).
+    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
     loop {
         // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
         // заливать serial плотным потоком диагностики.
@@ -613,15 +670,22 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // WP-5: реакция контура на сенсорный ввод. Таламус перенаправил Data
         // в Кору как SensoryGate; если синапсы сенсорного пути укрепились —
         // сигнал прошёл весь контур «орган чувств → Таламус → Кора».
-        let (w_sens_t, w_t_sens_c) = {
+        // WP-9: путей три, и каждый укрепляется независимо — по весам видно,
+        // какой орган в данный момент генерирует ввод.
+        let (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c) = {
             let syn = SYNAPSES.lock();
-            (syn[2].weight, syn[3].weight)
+            (
+                syn[2].weight, syn[3].weight, // COM1
+                syn[4].weight, syn[5].weight, // клавиатура
+                syn[6].weight, syn[7].weight, // диск
+            )
         };
-        if (w_sens_t, w_t_sens_c) != last_sensory {
-            last_sensory = (w_sens_t, w_t_sens_c);
+        let now_sensory = (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c);
+        if now_sensory != last_sensory {
+            last_sensory = now_sensory;
             let _ = stdout.write_fmt(format_args!(
-                "thalamic routing: sensor->thalamus={}, thalamus->cortex(sensory)={}\r\n",
-                w_sens_t, w_t_sens_c
+                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}]\r\n",
+                w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c
             ));
         }
     }
