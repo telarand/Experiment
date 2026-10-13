@@ -105,6 +105,7 @@ mod scheduler;
 mod interrupts;
 mod stem;
 mod allocator;
+mod sensors;
 
 use uefi::prelude::*;
 use core::fmt::Write;
@@ -196,17 +197,22 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     let stack_stem = crate::allocator::allocate_stack_for(4096, "stem");
     let stack_thalamus = crate::allocator::allocate_stack_for(4096, "thalamus");
     let stack_cortex = crate::allocator::allocate_stack_for(4096, "cortex");
+    // WP-4: стек нейрона-сенсора (COM1). Сенсор стартует в Terminated и
+    // пробуждается только после теста обучения — чтобы фазы 1/2 прошли
+    // идентично базовому прогону (см. блок wake_up(3) в конце main).
+    let stack_sensor = crate::allocator::allocate_stack_for(4096, "sensor");
 
     // Аллокатор не паникует — при исчерпании кучи откажем и остановим ядро.
-    let (stack_stem, stack_thalamus, stack_cortex) = match (stack_stem, stack_thalamus, stack_cortex) {
-        (Some(a), Some(b), Some(c)) => (a, b, c),
-        _ => {
-            let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
-            let (used, total) = crate::allocator::heap_status();
-            let _ = stdout.write_fmt(format_args!("heap {}/{} slots used\r\n", used, total));
-            loop {}
-        }
-    };
+    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor) =
+        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => {
+                let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
+                let (used, total) = crate::allocator::heap_status();
+                let _ = stdout.write_fmt(format_args!("heap {}/{} slots used\r\n", used, total));
+                loop {}
+            }
+        };
 
     // WP-3: полная 256-векторная IDT + маскировка 8259 (таймер — LAPIC на 0x20).
     crate::interrupts::InterruptManager::init();
@@ -269,9 +275,26 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
         t_cortex.state = ThreadState::Sleeping;
 
+        // WP-4: нейрон-сенсор (орган чувств, COM1). Приоритет 15 — ниже
+        // Ствола (30) и Таламуса (20), но выше Коры (10): сенсорный ввод
+        // важнее фоновой обработки, но не должен перебивать ритм жизни.
+        // ⚠️ Стартует в Terminated: watchdog Ствола пропускает только
+        // Terminated-нейроны, а Sleeping-сенсор с last_pulse=0 был бы
+        // рефлекторно перезапущен во время фаз 1/2 — это нарушило бы
+        // базовый прогон обучения. Пробуждение — через wake_up(3) в конце
+        // main, после `Plasticity Test Finished`.
+        let mut t_sensor = Thread::new(
+            3,
+            stack_sensor,
+            15,
+            crate::sensors::sensor_task as *const () as usize,
+        );
+        t_sensor.state = ThreadState::Terminated;
+
         let _ = sched.add_thread(t_stem);
         let _ = sched.add_thread(t_thalamus);
         let _ = sched.add_thread(t_cortex);
+        let _ = sched.add_thread(t_sensor);
 
         *SCHEDULER.lock() = Some(sched);
 
@@ -367,8 +390,52 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
 
     let _ = stdout.write_fmt(format_args!("Plasticity Test Finished.\r\n"));
 
+    // WP-4: пробуждаем орган чувств. До этого момента сенсор был в Terminated
+    // (watchdog его игнорировал — фазы обучения прошли нетронутыми). Теперь
+    // ядро готово принимать внешний ввод: нить-сенсор опрашивает COM1 и
+    // превращает байты в синаптические сигналы Data для Таламуса.
+    {
+        let mut sched_guard = SCHEDULER.lock();
+        if let Some(s) = sched_guard.as_mut() {
+            s.wake_up(crate::sensors::SENSOR_NEURON_ID);
+        }
+    }
+    let _ = stdout.write_fmt(format_args!(
+        "Sensory neuron online: send bytes via serial (COM1).\r\n"
+    ));
+
     // Главная нить завершила обучение. Нейроны продолжают жить по тикам
-    // таймера и watchdog'у Ствола — но Stem pulse больше некому вызывать,
-    // поэтому система плавно затухает. Ядро не падает — это и есть успех.
-    loop {}
+    // таймера и watchdog'у Ствола. Сенсор крутится под вытесняющим
+    // планировщиком и читает COM1; здесь мы лишь наблюдаем за счётчиком
+    // принятых байтов и печатаем его, когда он меняется. Ядро не падает.
+    let mut last_bytes = 0u64;
+    loop {
+        // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
+        // заливать serial плотным потоком диагностики.
+        let mut spin = 0u64;
+        while spin < 2_000_000 {
+            core::hint::spin_loop();
+            spin += 1;
+        }
+
+        // Будим сенсор: он опросит COM1 за один такт и снова уснёт
+        // (см. `sensor_task` — почему сон обязателен). Без этого сенсор
+        // остался бы Sleeping навсегда.
+        {
+            let mut sched_guard = SCHEDULER.lock();
+            if let Some(s) = sched_guard.as_mut() {
+                s.wake_up(crate::sensors::SENSOR_NEURON_ID);
+            }
+        }
+
+        let received = crate::sensors::sensor_bytes();
+        if received != last_bytes {
+            last_bytes = received;
+            let _ = stdout.write_fmt(format_args!(
+                "sensor: {} bytes received, {} overruns\r\n",
+                received,
+                crate::sensors::sensor_overruns()
+            ));
+        }
+    }
 }
