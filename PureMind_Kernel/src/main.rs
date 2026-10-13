@@ -120,8 +120,8 @@ static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(Non
 static SYNAPSES: spin::Mutex<[SynapseWeight; 4]> = spin::Mutex::new([
     SynapseWeight::new(0, 1), // Ствол -> Таламус
     SynapseWeight::new(1, 2), // Таламус -> Кора
-    SynapseWeight::new(0, 0), // Заглушки
-    SynapseWeight::new(0, 0),
+    SynapseWeight::new(3, 1), // WP-5: Сенсор -> Таламус (сенсорный путь)
+    SynapseWeight::new(1, 2), // WP-5: Таламус -> Кора (сенсорный путь)
 ]);
 
 pub extern "C" fn noop_task() {
@@ -231,36 +231,97 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             }
         }
 
-        // 2. Таламус (Thalamus) - Обучаемый фильтр
+        // 2. Таламус (Thalamus) — обучаемый фильтр-диспетчер (WP-5)
+        //
+        // Разбирает **всю** почту ящика 1 за один такт (а не одно сообщение):
+        // иначе сообщения копились бы до следующего перезапуска нейрона.
+        // Приём — коротким блоком под локом DISPATCHER, обработка — снаружи,
+        // вложенных локов нет (см. правило в CONTEXT §5: ordering SCHEDULER→
+        // DISPATCHER в main, тут наоборот — но timer_preempt использует
+        // try_lock, поэтому вытеснение внутри лока не переключает нить).
         extern "C" fn thalamus_task() {
-            if let Some(disp) = DISPATCHER.lock().as_mut() {
-                if let Some(msg) = disp.receive(1) {
-                    if msg.signal_type == SignalType::LifePulse {
-                        // ОБУЧЕНИЕ: Укрепляем синапс Ствол -> Таламус
-                        SYNAPSES.lock()[0].strengthen();
+            loop {
+                let msg = DISPATCHER
+                    .lock()
+                    .as_mut()
+                    .and_then(|d| d.receive(1));
+                let Some(msg) = msg else { break };
 
-                        // Рассчитываем приоритет на основе веса синапса
-                        let dynamic_priority = 10 + SYNAPSES.lock()[0].weight;
-
+                match msg.signal_type {
+                    SignalType::LifePulse => {
+                        // Импульс жизни от Ствола: укрепляем синапс
+                        // Ствол→Таламус и открываем гейт в Кору.
+                        let dynamic_priority = {
+                            let mut syn = SYNAPSES.lock();
+                            syn[0].strengthen();
+                            10 + syn[0].weight
+                        };
                         if let Some(s) = SCHEDULER.lock().as_mut() {
                             s.wake_up(2);
                         }
-
-                        let gate_msg = SynapseMessage::new(1, 2, SignalType::ThalamicGate, dynamic_priority, [0xBB; 32]);
-                        let _ = disp.send(gate_msg);
+                        let gate_msg = SynapseMessage::new(
+                            1, 2, SignalType::ThalamicGate, dynamic_priority, [0xBB; 32],
+                        );
+                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
                     }
+                    SignalType::Data => {
+                        // Сенсорный ввод от органа чувств (нейрон 3).
+                        // Таламус — фильтр на пути в Кору: укрепляем сенсорный
+                        // синапс и перенаправляем сигнал в Кору как SensoryGate
+                        // с динамическим приоритетом. Кора отличит его от
+                        // heartbeat-гейта по типу сигнала и укрепит **другой**
+                        // синапс — так видно, что сигнал реально прошёл контур.
+                        //
+                        // Подавление шума: пустая посылка (нет байта) — drop.
+                        if msg.payload[0] == 0 {
+                            continue;
+                        }
+                        let dynamic_priority = {
+                            let mut syn = SYNAPSES.lock();
+                            syn[2].strengthen();
+                            10 + syn[2].weight
+                        };
+                        if let Some(s) = SCHEDULER.lock().as_mut() {
+                            s.wake_up(2);
+                        }
+                        let mut payload = [0u8; 32];
+                        payload[0] = msg.payload[0];
+                        let gate_msg = SynapseMessage::new(
+                            1, 2, SignalType::SensoryGate, dynamic_priority, payload,
+                        );
+                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                    }
+                    // Шум (Interrupt/SystemRequest/Homeostasis/Emergency и
+                    // прочее) — подавляется: Таламус не пускает мусор в Кору.
+                    _ => {}
                 }
             }
         }
 
         // 3. Кора (Cortex) - Обрабатывает сигнал
+        //
+        // Реагирует на сенсорный сигнал иначе, чем на heartbeat: для
+        // ThalamicGate укрепляется синапс Таламус→Кора [1], а для
+        // SensoryGate — **другой** синапс, сенсорный путь [3].
         extern "C" fn cortex_task() {
-            if let Some(disp) = DISPATCHER.lock().as_mut() {
-                if let Some(msg) = disp.receive(2) {
-                    if msg.signal_type == SignalType::ThalamicGate {
+            loop {
+                let msg = DISPATCHER
+                    .lock()
+                    .as_mut()
+                    .and_then(|d| d.receive(2));
+                let Some(msg) = msg else { break };
+
+                match msg.signal_type {
+                    SignalType::ThalamicGate => {
                         // ОБУЧЕНИЕ: Укрепляем синапс Таламус -> Кора
                         SYNAPSES.lock()[1].strengthen();
                     }
+                    SignalType::SensoryGate => {
+                        // WP-5: сенсорный сигнал прошёл фильтр Таламуса.
+                        // Укрепляем сенсорный синапс — отдельный от heartbeat.
+                        SYNAPSES.lock()[3].strengthen();
+                    }
+                    _ => {}
                 }
             }
             if let Some(s) = SCHEDULER.lock().as_mut() {
@@ -409,6 +470,9 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // планировщиком и читает COM1; здесь мы лишь наблюдаем за счётчиком
     // принятых байтов и печатаем его, когда он меняется. Ядро не падает.
     let mut last_bytes = 0u64;
+    // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
+    // Печать только при росте: так видна реакция контура на ввод.
+    let mut last_sensory = (1u32, 1u32);
     loop {
         // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
         // заливать serial плотным потоком диагностики.
@@ -435,6 +499,21 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 "sensor: {} bytes received, {} overruns\r\n",
                 received,
                 crate::sensors::sensor_overruns()
+            ));
+        }
+
+        // WP-5: реакция контура на сенсорный ввод. Таламус перенаправил Data
+        // в Кору как SensoryGate; если синапсы сенсорного пути укрепились —
+        // сигнал прошёл весь контур «орган чувств → Таламус → Кора».
+        let (w_sens_t, w_t_sens_c) = {
+            let syn = SYNAPSES.lock();
+            (syn[2].weight, syn[3].weight)
+        };
+        if (w_sens_t, w_t_sens_c) != last_sensory {
+            last_sensory = (w_sens_t, w_t_sens_c);
+            let _ = stdout.write_fmt(format_args!(
+                "thalamic routing: sensor->thalamus={}, thalamus->cortex(sensory)={}\r\n",
+                w_sens_t, w_t_sens_c
             ));
         }
     }
