@@ -204,11 +204,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // WP-7: стек нейрона-клавиатуры (PS/2, слот 4). Тот же режим старта, что
     // у COM1-сенсора — Terminated до конца теста обучения.
     let stack_kbd = crate::allocator::allocate_stack_for(4096, "kbd");
+    // WP-8: стек нейрона-диска (ATA PIO, слот 5). Тот же режим старта, что
+    // у двух других органов чувств — Terminated до конца теста обучения.
+    let stack_disk = crate::allocator::allocate_stack_for(4096, "disk");
 
     // Аллокатор не паникует — при исчерпании кучи откажем и остановим ядро.
-    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd) =
-        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd) {
-            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
+    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk) =
+        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => (a, b, c, d, e, f),
             _ => {
                 let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
                 let (used, total) = crate::allocator::heap_status();
@@ -371,11 +374,28 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         );
         t_kbd.state = ThreadState::Terminated;
 
+        // WP-8: нейрон-диск (орган чувств, ATA PIO, слот 5). Приоритет
+        // 15 — тот же, что у COM1-сенсора и клавиатуры: все органы чувств
+        // равны по важности, ниже Ствола (30) и Таламуса (20), выше Коры.
+        // ⚠️ Стартует в Terminated по той же причине, что и два других
+        // органа чувств: watchdog Ствола пропускает только Terminated-нейроны,
+        // а Sleeping-нейрон с last_pulse=0 был бы рефлекторно перезапущен
+        // во время фаз обучения и сломал бы базовый прогон. Пробуждение —
+        // wake_up(5) в конце main, после `Plasticity Test Finished`.
+        let mut t_disk = Thread::new(
+            5,
+            stack_disk,
+            15,
+            crate::sensors::disk_task as *const () as usize,
+        );
+        t_disk.state = ThreadState::Terminated;
+
         let _ = sched.add_thread(t_stem);
         let _ = sched.add_thread(t_thalamus);
         let _ = sched.add_thread(t_cortex);
         let _ = sched.add_thread(t_sensor);
         let _ = sched.add_thread(t_kbd);
+        let _ = sched.add_thread(t_disk);
 
         *SCHEDULER.lock() = Some(sched);
 
@@ -490,11 +510,23 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             s.wake_up(crate::sensors::KBD_NEURON_ID);
         }
     }
+    // WP-8: пробуждаем третий орган чувств — диск (слот 5). До этого
+    // момента нейрон был в Terminated, фазы обучения прошли нетронутыми.
+    // Первый такт выставит nIEN и детектирует устройство с загрузочным MBR.
+    {
+        let mut sched_guard = SCHEDULER.lock();
+        if let Some(s) = sched_guard.as_mut() {
+            s.wake_up(crate::sensors::DISK_NEURON_ID);
+        }
+    }
     let _ = stdout.write_fmt(format_args!(
         "Sensory neuron online: send bytes via serial (COM1).\r\n"
     ));
     let _ = stdout.write_fmt(format_args!(
         "Keyboard neuron online: type keys via qemu_type (PS/2).\r\n"
+    ));
+    let _ = stdout.write_fmt(format_args!(
+        "Disk neuron online: reading MBR sector 0 via ATA PIO.\r\n"
     ));
 
     // Главная нить завершила обучение. Нейроны продолжают жить по тикам
@@ -505,6 +537,9 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // WP-7: счётчик нажатий клавиатуры для диагностики (печать только при
     // росте — тот же принцип, что у COM1-счётчика).
     let mut last_keys = 0u64;
+    // WP-8: счётчик прочитанных секторов для диагностики (печать только при
+    // росте — тот же принцип, что у COM1/kbd-счётчиков).
+    let mut last_sectors = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
     // Печать только при росте: так видна реакция контура на ввод.
     let mut last_sensory = (1u32, 1u32);
@@ -534,6 +569,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 s.wake_up(crate::sensors::KBD_NEURON_ID);
             }
         }
+        // WP-8: будим и диск — тот же ритм (одно чтение сектора 0 за
+        // wake_up, затем sleep + int 0x40).
+        {
+            let mut sched_guard = SCHEDULER.lock();
+            if let Some(s) = sched_guard.as_mut() {
+                s.wake_up(crate::sensors::DISK_NEURON_ID);
+            }
+        }
 
         let received = crate::sensors::sensor_bytes();
         if received != last_bytes {
@@ -551,6 +594,20 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         if pressed != last_keys {
             last_keys = pressed;
             let _ = stdout.write_fmt(format_args!("kbd: {} keys pressed\r\n", pressed));
+        }
+
+        // WP-8: реакция на чтение диска. Счётчик растёт только на успешные
+        // чтения сектора 0 (сигнатура MBR `0x55AA` на месте); неудачи
+        // считаются отдельно — если растут только ошибки, накопитель
+        // недоступен или это не загрузочный диск.
+        let sectors = crate::sensors::disk_sectors();
+        if sectors != last_sectors {
+            last_sectors = sectors;
+            let _ = stdout.write_fmt(format_args!(
+                "disk: {} sectors read, {} errors\r\n",
+                sectors,
+                crate::sensors::disk_errors()
+            ));
         }
 
         // WP-5: реакция контура на сенсорный ввод. Таламус перенаправил Data
