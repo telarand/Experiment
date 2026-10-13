@@ -201,11 +201,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // пробуждается только после теста обучения — чтобы фазы 1/2 прошли
     // идентично базовому прогону (см. блок wake_up(3) в конце main).
     let stack_sensor = crate::allocator::allocate_stack_for(4096, "sensor");
+    // WP-7: стек нейрона-клавиатуры (PS/2, слот 4). Тот же режим старта, что
+    // у COM1-сенсора — Terminated до конца теста обучения.
+    let stack_kbd = crate::allocator::allocate_stack_for(4096, "kbd");
 
     // Аллокатор не паникует — при исчерпании кучи откажем и остановим ядро.
-    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor) =
-        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor) {
-            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd) =
+        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
             _ => {
                 let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
                 let (used, total) = crate::allocator::heap_status();
@@ -352,10 +355,27 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         );
         t_sensor.state = ThreadState::Terminated;
 
+        // WP-7: нейрон-клавиатура (орган чувств, PS/2, слот 4). Приоритет
+        // 15 — тот же, что у COM1-сенсора: оба органа чувств равны по
+        // важности, ниже Ствола (30) и Таламуса (20), выше Коры (10).
+        // ⚠️ Стартует в Terminated по той же причине, что и COM1-сенсор:
+        // watchdog Ствола пропускает только Terminated-нейроны, а
+        // Sleeping-нейрон с last_pulse=0 был бы рефлекторно перезапущен
+        // во время фаз обучения и сломал бы базовый прогон. Пробуждение —
+        // wake_up(4) в конце main, после `Plasticity Test Finished`.
+        let mut t_kbd = Thread::new(
+            4,
+            stack_kbd,
+            15,
+            crate::sensors::kbd_task as *const () as usize,
+        );
+        t_kbd.state = ThreadState::Terminated;
+
         let _ = sched.add_thread(t_stem);
         let _ = sched.add_thread(t_thalamus);
         let _ = sched.add_thread(t_cortex);
         let _ = sched.add_thread(t_sensor);
+        let _ = sched.add_thread(t_kbd);
 
         *SCHEDULER.lock() = Some(sched);
 
@@ -461,8 +481,20 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             s.wake_up(crate::sensors::SENSOR_NEURON_ID);
         }
     }
+    // WP-7: пробуждаем второй орган чувств — клавиатуру (слот 4). Тот же
+    // режим: до этого момента нейрон был в Terminated, фазы обучения шли
+    // нетронутыми. Первый такт сенсор сбросит мусор инициализации firmware.
+    {
+        let mut sched_guard = SCHEDULER.lock();
+        if let Some(s) = sched_guard.as_mut() {
+            s.wake_up(crate::sensors::KBD_NEURON_ID);
+        }
+    }
     let _ = stdout.write_fmt(format_args!(
         "Sensory neuron online: send bytes via serial (COM1).\r\n"
+    ));
+    let _ = stdout.write_fmt(format_args!(
+        "Keyboard neuron online: type keys via qemu_type (PS/2).\r\n"
     ));
 
     // Главная нить завершила обучение. Нейроны продолжают жить по тикам
@@ -470,6 +502,9 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // планировщиком и читает COM1; здесь мы лишь наблюдаем за счётчиком
     // принятых байтов и печатаем его, когда он меняется. Ядро не падает.
     let mut last_bytes = 0u64;
+    // WP-7: счётчик нажатий клавиатуры для диагностики (печать только при
+    // росте — тот же принцип, что у COM1-счётчика).
+    let mut last_keys = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
     // Печать только при росте: так видна реакция контура на ввод.
     let mut last_sensory = (1u32, 1u32);
@@ -491,6 +526,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 s.wake_up(crate::sensors::SENSOR_NEURON_ID);
             }
         }
+        // WP-7: будим и клавиатуру — тот же ритм (один такт опроса i8042
+        // за wake_up, затем sleep + int 0x40).
+        {
+            let mut sched_guard = SCHEDULER.lock();
+            if let Some(s) = sched_guard.as_mut() {
+                s.wake_up(crate::sensors::KBD_NEURON_ID);
+            }
+        }
 
         let received = crate::sensors::sensor_bytes();
         if received != last_bytes {
@@ -500,6 +543,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 received,
                 crate::sensors::sensor_overruns()
             ));
+        }
+
+        // WP-7: реакция на клавиатурный ввод. Счётчик растёт только на
+        // make-коды нажатий (break-коды фильтруются в `kbd_task`).
+        let pressed = crate::sensors::kbd_keys();
+        if pressed != last_keys {
+            last_keys = pressed;
+            let _ = stdout.write_fmt(format_args!("kbd: {} keys pressed\r\n", pressed));
         }
 
         // WP-5: реакция контура на сенсорный ввод. Таламус перенаправил Data
