@@ -4,6 +4,13 @@
 /// Уникальный идентификатор нейрона (модуля)
 pub type NeuronId = u32;
 
+/// Ёмкость системы: максимальное число нейронов (почтовых ящиков и слотов
+/// планировщика). Слоты 0..3 заняты ядром контура — 0=Ствол, 1=Таламус,
+/// 2=Кора, 3=сенсор(COM1); 4..7 — под будущие органы чувств (клавиатура PS/2,
+/// диск и т.д.). Определено здесь, потому что `NeuronId` живёт здесь, а
+/// планировчик тянет константу отсюда (без цикла зависимостей).
+pub const MAX_NEURONS: usize = 8;
+
 /// Типы сигналов в системе
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,26 +126,21 @@ impl Mailbox {
 
 /// Центральный диспетчер сообщений
 pub struct SynapseDispatcher {
-    // В будущем здесь будет динамический массив ящиков, 
+    // В будущем здесь будет динамический массив ящиков,
     // сейчас для теста создадим фиксированное количество
-    pub mailboxes: [Mailbox; 4], 
+    pub mailboxes: [Mailbox; MAX_NEURONS],
 }
 
 impl SynapseDispatcher {
     pub const fn new() -> Self {
         Self {
-            mailboxes: [
-                Mailbox::new(),
-                Mailbox::new(),
-                Mailbox::new(),
-                Mailbox::new(),
-            ],
+            mailboxes: [const { Mailbox::new() }; MAX_NEURONS],
         }
     }
 
     /// Отправка сообщения через диспетчер
     pub fn send(&mut self, msg: SynapseMessage) -> Result<(), &'static str> {
-        if msg.target_id >= 4 {
+        if msg.target_id as usize >= MAX_NEURONS {
             return Err("Target NeuronId out of range");
         }
         self.mailboxes[msg.target_id as usize].push(msg)
@@ -146,7 +148,7 @@ impl SynapseDispatcher {
 
     /// Получение сообщения для конкретного нейрона
     pub fn receive(&mut self, neuron_id: NeuronId) -> Option<SynapseMessage> {
-        if neuron_id >= 4 {
+        if neuron_id as usize >= MAX_NEURONS {
             return None;
         }
         self.mailboxes[neuron_id as usize].pop()

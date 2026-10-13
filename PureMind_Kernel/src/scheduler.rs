@@ -5,7 +5,7 @@
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::ipc::NeuronId;
+use crate::ipc::{MAX_NEURONS, NeuronId};
 
 /// Состояние потока исполнения
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,15 +143,17 @@ pub(crate) fn build_start_frame(stack: &mut [u8], entry_point: usize) -> usize {
 
 /// Основной планировщик «Лимбик»
 pub struct LimbicScheduler {
-    pub threads: [Option<Thread>; 4],
+    pub threads: [Option<Thread>; MAX_NEURONS],
     pub current_thread: usize,
     pub global_ticks: u64,
 }
 
 /// Слот-маркер «главной нити»: main() — тоже контекст исполнения, но он не
-/// лежит в массиве `threads` (там только нейроны 0..3). `current_thread ==
-/// MAIN_THREAD` означает, что сейчас выполняется главная нить.
-pub const MAIN_THREAD: usize = 4;
+/// лежит в массиве `threads` (там только нейроны 0..MAX_NEURONS-1).
+/// `current_thread == MAIN_THREAD` означает, что сейчас выполняется главная
+/// нить. Маркер обязан лежать **за пределами** массива нейронов — поэтому он
+/// равен `MAX_NEURONS`, а не захардкоженной четвёрке.
+pub const MAIN_THREAD: usize = MAX_NEURONS;
 
 /// Сохранённый контекст main(). Заполняется при первом же переключении
 /// (трамплин пишет указатель блока регистров) и используется для возврата
@@ -161,7 +163,7 @@ pub static mut MAIN_CTX: ThreadContext = ThreadContext { rsp: 0 };
 impl LimbicScheduler {
     pub const fn new() -> Self {
         Self {
-            threads: [const { None }; 4],
+            threads: [const { None }; MAX_NEURONS],
             // Стартер — главная нить: main() уже исполняется, когда планировщик
             // инициализируется. Если поставить сюда реальный слот нейрона, первый
             // switch сохранит контекст main в чужую нить, а MAIN_CTX останется
@@ -173,7 +175,7 @@ impl LimbicScheduler {
 
     pub fn add_thread(&mut self, thread: Thread) -> Result<(), &'static str> {
         let id = thread.id;
-        if id >= 4 {
+        if id as usize >= MAX_NEURONS {
             return Err("Too many neurons");
         }
         self.threads[id as usize] = Some(thread);
@@ -181,6 +183,13 @@ impl LimbicScheduler {
     }
 
     pub fn wake_up(&mut self, id: NeuronId) {
+        // Граница: нейронов с id >= MAX_NEURONS не существует. Раньше индекс
+        // шёл без проверки — любой ошибочный NeuronId ронял ядро в panic, а
+        // ядро не должно паниковать (дисциплина Redox). Источник новых
+        // вызовов — будущие органы чувств, поэтому проверка на границе системы.
+        if id as usize >= MAX_NEURONS {
+            return;
+        }
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Ready;
 
@@ -195,6 +204,9 @@ impl LimbicScheduler {
     }
 
     pub fn sleep(&mut self, id: NeuronId) {
+        if id as usize >= MAX_NEURONS {
+            return;
+        }
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Sleeping;
         }
