@@ -1101,4 +1101,5 @@ D:\Experiment\
 │   ├── qemu_output.log                                 # лог QEMU; перезаписывается run.bat при каждом запуске
 │   └── DEBT_AND_FAILURES.md                            # канон аварий — не удалять
 └── Orchestrator\                                       # ← этот хаб (контекст + план + агенты)
+    └── WP-10-net-research.md                            # отчёт research-спайка: сеть e1000 (PCI/MMIO/RX-кольцо/грабли QEMU)
 ```
