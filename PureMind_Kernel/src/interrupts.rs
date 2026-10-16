@@ -33,6 +33,7 @@
 use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::VirtAddr;
+use uefi_services;
 
 /// Вектор таймера Local APIC, настроенный прошивкой OVMF (10 мс).
 const TIMER_VECTOR: u8 = 0x20;
@@ -157,6 +158,65 @@ pub extern "x86-interrupt" fn default_handler(_stack_frame: InterruptStackFrame)
     }
 }
 
+/// Обработчик критических исключений для рефлекторной защиты (WP-11).
+///
+/// Заменяет `default_handler` для векторов #PF, #SS, #GP, #DF.
+///
+/// Действия:
+///   1. Пытается захватить `SCHEDULER` через `try_lock` (нельзя блокировать).
+///   2. Если лок получен и текущий поток — не главная нить, перезапускает
+///      упавший нейрон через `stem::restart_neuron`.
+///   3. Пишет диагностическое сообщение в stdout.
+///   4. Отпускает лок и вызывает `schedule()` (int 0x40) для переключения
+///      контекста.
+///
+/// Если `try_lock` не удался или scheduler не проинициализирован —
+/// бесконечный спин (как `default_handler`).
+#[no_mangle]
+pub extern "x86-interrupt" fn emergency_handler(_stack_frame: InterruptStackFrame) {
+    // Пытаемся захватить планировщик без блокировки.
+    let mut guard = match crate::SCHEDULER.try_lock() {
+        Some(g) => g,
+        None => {
+            // Лок занят — не можем безопасно перезапустить нейрон.
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
+
+    let Some(sched) = guard.as_mut() else {
+        // Планировщик ещё не создан.
+        drop(guard);
+        loop {
+            core::hint::spin_loop();
+        }
+    };
+
+    let current = sched.current_thread;
+    if current != crate::scheduler::MAIN_THREAD {
+        if let Some(thread) = sched.threads[current].as_mut() {
+            let neuron_id = thread.id;
+            // Перезапуск нейрона.
+            crate::stem::restart_neuron(thread, sched.global_ticks);
+            // Диагностика.
+            uefi_services::print!("Emergency: neuron {} restarted due to exception\r\n", neuron_id);
+        }
+    }
+
+    drop(guard);
+
+    // Переключение контекста — даём другим нейронам шанс.
+    unsafe {
+        crate::scheduler::LimbicScheduler::schedule();
+    }
+
+    // Сюда управление не вернётся.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 /// Заполнить ВСЕ 256 векторов IDT present-обработчиками.
 ///
 /// Ключевой инвариант WP-3: not-present гейт не должен существовать никогда.
@@ -206,6 +266,17 @@ fn fill_all_vectors() {
         set_exc!(hv_injection_exception);
         set_exc!(vmm_communication_exception);
         set_exc!(security_exception);
+
+        // WP-11: критические исключения — обработчик с рефлекторной защитой.
+        // Эти векторы заменяют default_handler на emergency_handler.
+        IDT.double_fault
+            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+        IDT.stack_segment_fault
+            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+        IDT.general_protection_fault
+            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+        IDT.page_fault
+            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
 
         // Таймер — ASM-трамплин: сохраняет полный контекст, шлёт EOI,
         // переключает нить через `timer_preempt` и возвращается через `iretq`.
