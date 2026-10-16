@@ -53,7 +53,7 @@
 **Параметры запуска ядра (взяты из `run.bat` — это эталон):**
 ```
 qemu_boot(name="pmos",
-  extra_args="-bios D:\Experiment\PureMind_Kernel\OVMF.fd -drive file=fat:rw:D:\Experiment\PureMind_Kernel\boot_dir,format=raw",
+  extra_args="-bios D:\Experiment\PureMind_Kernel\OVMF.fd -drive file=fat:rw:D:\Experiment\PureMind_Kernel\boot_dir,format=raw -netdev socket,id=n0,listen=127.0.0.1:1234 -device e1000,netdev=n0",
   memory_mb=512)
 ```
 - `qemu_boot` требует минимум один из `iso`/`kernel`/`disk`. Наш загрузчик — FAT-директория
@@ -62,6 +62,14 @@ qemu_boot(name="pmos",
 - Параметры, которые qemu-mcp задаёт сам: `-name`, `-m`, `-display`, `-qmp`. Их **нельзя**
   дублировать в `extra_args`.
 - OVMF: `D:\Experiment\PureMind_Kernel\OVMF.fd` (локальная копия).
+- ⚠️ **WP-10: сеть.** NIC добавлен в `extra_args`: `-netdev socket,id=n0,listen=127.0.0.1:1234`
+  строго **до** `-device e1000,netdev=n0` (порядок важен, `id=n0` обязательно).
+  Socket-netdev — единственный способ влить сырой кадр в гостя без TX со стороны
+  ядра; линк поднят всегда. Тестовые кадры шлёт хост-скрипт
+  `PureMind_Kernel\send_net_test.py` (протокол: `[4 байта длины BE][кадр]`,
+  кадр — broadcast, чтобы пройти RX-фильтр e1000 по BAM). ⚠️ В `run.bat` пользователя
+  сети нет — я скрипты пользователя не трогаю; FOR TESTING используется qemu_boot
+  с NIC в `extra_args`.
 - ⚠️ **Загрузка идёт через UEFI Shell**, а не сразу. Рабочий способ: дождаться `Shell>`
   и ввести `FS0:\EFI\BOOT\BOOTX64.EFI` (проверено — ядро запускается).
   ⚠️ **Особенность `qemu_type`:** первые символы могут «съедаться», если ввод начался

@@ -1,0 +1,9 @@
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+
+[target.x86_64-unknown-uefi]
+linker = "rust-lld"
+runner = "wscript"
+
+[build]
+target = "x86_64-unknown-uefi"

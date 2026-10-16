@@ -119,9 +119,10 @@ static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(Non
 // Память синапсов (связи между отделами)
 // WP-9: каждый орган чувств имеет **свой** сенсорный путь — пара
 // «орган→Таламус» + «Таламус→Кора». Таламус маршрутизирует по source_id
-// входящего Data-сообщения (3=COM1, 4=клавиатура, 5=диск), Кора — по
+// входящего Data-сообщения (3=COM1, 4=клавиатура, 5=диск, 6=сеть), Кора — по
 // payload[1] гейта. Так Кора видит, какой именно орган сработал.
-static SYNAPSES: spin::Mutex<[SynapseWeight; 8]> = spin::Mutex::new([
+// WP-10: добавлен четвёртый орган чувств — сеть (e1000), пара [8]/[9].
+static SYNAPSES: spin::Mutex<[SynapseWeight; 10]> = spin::Mutex::new([
     SynapseWeight::new(0, 1), // [0] Ствол -> Таламус
     SynapseWeight::new(1, 2), // [1] Таламус -> Кора (heartbeat)
     SynapseWeight::new(3, 1), // [2] WP-5: COM1-сенсор -> Таламус
@@ -130,6 +131,8 @@ static SYNAPSES: spin::Mutex<[SynapseWeight; 8]> = spin::Mutex::new([
     SynapseWeight::new(1, 2), // [5] WP-9: Таламус -> Кора (kbd-путь)
     SynapseWeight::new(5, 1), // [6] WP-9: Диск -> Таламус
     SynapseWeight::new(1, 2), // [7] WP-9: Таламус -> Кора (disk-путь)
+    SynapseWeight::new(6, 1), // [8] WP-10: Сеть -> Таламус
+    SynapseWeight::new(1, 2), // [9] WP-10: Таламус -> Кора (net-путь)
 ]);
 
 pub extern "C" fn noop_task() {
@@ -215,11 +218,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // WP-8: стек нейрона-диска (ATA PIO, слот 5). Тот же режим старта, что
     // у двух других органов чувств — Terminated до конца теста обучения.
     let stack_disk = crate::allocator::allocate_stack_for(4096, "disk");
+    // WP-10: стек нейрона-сети (e1000, слот 6). Тот же режим старта, что
+    // у трёх других органов чувств — Terminated до конца теста обучения.
+    let stack_net = crate::allocator::allocate_stack_for(4096, "net");
 
     // Аллокатор не паникует — при исчерпании кучи откажем и остановим ядро.
-    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk) =
-        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk) {
-            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => (a, b, c, d, e, f),
+    let (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk, stack_net) =
+        match (stack_stem, stack_thalamus, stack_cortex, stack_sensor, stack_kbd, stack_disk, stack_net) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) => (a, b, c, d, e, f, g),
             _ => {
                 let _ = stdout.write_fmt(format_args!("FATAL: cannot allocate neuron stacks\r\n"));
                 let (used, total) = crate::allocator::heap_status();
@@ -295,11 +301,11 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         // Сенсорный ввод от органа чувств. WP-9: Таламус
                         // **различает источники** — каждый орган чувств имеет
                         // свой сенсорный путь (своя пара синапсов). Маршрутизация
-                        // — по `msg.source_id`: 3=COM1, 4=клавиатура, 5=диск.
-                        // Кора отличит гейт от heartbeat по типу сигнала и
-                        // укрепит синапс именно того органа, который сработал
-                        // (id органа передаём в `payload[1]`), а орган,
-                        // передавший нулевой байт, отбрасываем как шум.
+                        // — по `msg.source_id`: 3=COM1, 4=клавиатура, 5=диск,
+                        // 6=сеть (WP-10). Кора отличит гейт от heartbeat по
+                        // типу сигнала и укрепит синапс именно того органа,
+                        // который сработал (id органа передаём в `payload[1]`),
+                        // а орган, передавший нулевой байт, отбрасываем как шум.
                         if msg.payload[0] == 0 {
                             continue;
                         }
@@ -310,6 +316,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                             crate::sensors::SENSOR_NEURON_ID => 2, // COM1
                             crate::sensors::KBD_NEURON_ID => 4,    // PS/2
                             crate::sensors::DISK_NEURON_ID => 6,   // ATA PIO
+                            crate::sensors::NET_NEURON_ID => 8,    // e1000 (WP-10)
                             _ => continue, // неизвестный орган — шум, drop
                         };
                         // Best-effort: то же правило, что и для LifePulse —
@@ -375,6 +382,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                             3 => 3, // COM1 (SENSOR_NEURON_ID)
                             4 => 5, // PS/2 (KBD_NEURON_ID)
                             5 => 7, // ATA PIO (DISK_NEURON_ID)
+                            6 => 9, // e1000 (NET_NEURON_ID, WP-10)
                             _ => 3, // fallback: COM1-путь (не должно быть)
                         };
                         if let Some(mut syn) = SYNAPSES.try_lock() {
@@ -444,12 +452,30 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         );
         t_disk.state = ThreadState::Terminated;
 
+        // WP-10: нейрон-сеть (орган чувств, e1000, слот 6). Приоритет
+        // 15 — тот же, что у остальных органов чувств: все они равны по
+        // важности, ниже Ствола (30) и Таламуса (20), выше Коры (10).
+        // ⚠️ Стартует в Terminated по той же причине, что и три других
+        // органа чувств: watchdog Ствола пропускает только Terminated-нейроны,
+        // а Sleeping-нейрон с last_pulse=0 был бы рефлекторно перезапущен
+        // во время фаз обучения и сломал бы базовый прогон. Пробуждение —
+        // wake_up(6) в конце main, после `Plasticity Test Finished`. Первый
+        // такт проинициализирует устройство: PCI-пробинг e1000 и RX-кольцо.
+        let mut t_net = Thread::new(
+            6,
+            stack_net,
+            15,
+            crate::sensors::net_task as *const () as usize,
+        );
+        t_net.state = ThreadState::Terminated;
+
         let _ = sched.add_thread(t_stem);
         let _ = sched.add_thread(t_thalamus);
         let _ = sched.add_thread(t_cortex);
         let _ = sched.add_thread(t_sensor);
         let _ = sched.add_thread(t_kbd);
         let _ = sched.add_thread(t_disk);
+        let _ = sched.add_thread(t_net);
 
         *SCHEDULER.lock() = Some(sched);
 
@@ -573,6 +599,17 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             s.wake_up(crate::sensors::DISK_NEURON_ID);
         }
     }
+    // WP-10: пробуждаем четвёртый орган чувств — сеть (слот 6). До этого
+    // момента нейрон был в Terminated, фазы обучения прошли нетронутыми.
+    // Первый такт проинициализирует e1000: PCI-пробинг по vendor/device id,
+    // BAR0, RX-кольцо из 8 дескрипторов и приём по поллингу (никаких
+    // прерываний устройства — IMC маскирует все, а 8259 и так замаскован).
+    {
+        let mut sched_guard = SCHEDULER.lock();
+        if let Some(s) = sched_guard.as_mut() {
+            s.wake_up(crate::sensors::NET_NEURON_ID);
+        }
+    }
     let _ = stdout.write_fmt(format_args!(
         "Sensory neuron online: send bytes via serial (COM1).\r\n"
     ));
@@ -581,6 +618,9 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     ));
     let _ = stdout.write_fmt(format_args!(
         "Disk neuron online: reading MBR sector 0 via ATA PIO.\r\n"
+    ));
+    let _ = stdout.write_fmt(format_args!(
+        "Network neuron online: send frames via send_net_test.py (e1000).\r\n"
     ));
 
     // Главная нить завершила обучение. Нейроны продолжают жить по тикам
@@ -594,12 +634,16 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // WP-8: счётчик прочитанных секторов для диагностики (печать только при
     // росте — тот же принцип, что у COM1/kbd-счётчиков).
     let mut last_sectors = 0u64;
+    // WP-10: счётчик принятых сетевых пакетов для диагностики (печать только
+    // при росте — тот же принцип, что у остальных счётчиков органов чувств).
+    let mut last_packets = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
     // WP-9: сенсорных путей теперь три — по одному на орган чувств
     // (COM1/kbd/disk), каждый — пара синапсов. Печать только при росте
     // любого из них: так видна реакция контура на ввод и видно, **какой**
     // орган сработал (его путь укрепляется отдельно от остальных).
-    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
+    // WP-10: путей четыре — добавлен сетевой (пара [8]/[9]).
+    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
     loop {
         // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
         // заливать serial плотным потоком диагностики.
@@ -632,6 +676,14 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             let mut sched_guard = SCHEDULER.lock();
             if let Some(s) = sched_guard.as_mut() {
                 s.wake_up(crate::sensors::DISK_NEURON_ID);
+            }
+        }
+        // WP-10: будим и сеть — тот же ритм (один опрос RX-кольца e1000
+        // за wake_up, затем sleep + int 0x40).
+        {
+            let mut sched_guard = SCHEDULER.lock();
+            if let Some(s) = sched_guard.as_mut() {
+                s.wake_up(crate::sensors::NET_NEURON_ID);
             }
         }
 
@@ -667,25 +719,40 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
             ));
         }
 
+        // WP-10: реакция на сетевой ввод. Счётчик растёт на каждый кадр,
+        // прошедший RX-фильтр e1000 (broadcast по BAM); инициализация NIC
+        // и любые неудачи считаются отдельно в `net_errors`.
+        let packets = crate::sensors::net_packets();
+        if packets != last_packets {
+            last_packets = packets;
+            let _ = stdout.write_fmt(format_args!(
+                "net: {} packets received, {} errors\r\n",
+                packets,
+                crate::sensors::net_errors()
+            ));
+        }
+
         // WP-5: реакция контура на сенсорный ввод. Таламус перенаправил Data
         // в Кору как SensoryGate; если синапсы сенсорного пути укрепились —
         // сигнал прошёл весь контур «орган чувств → Таламус → Кора».
         // WP-9: путей три, и каждый укрепляется независимо — по весам видно,
         // какой орган в данный момент генерирует ввод.
-        let (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c) = {
+        // WP-10: путей четыре — добавлен сетевой (пара [8]/[9]).
+        let (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c) = {
             let syn = SYNAPSES.lock();
             (
                 syn[2].weight, syn[3].weight, // COM1
                 syn[4].weight, syn[5].weight, // клавиатура
                 syn[6].weight, syn[7].weight, // диск
+                syn[8].weight, syn[9].weight, // сеть
             )
         };
-        let now_sensory = (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c);
+        let now_sensory = (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c);
         if now_sensory != last_sensory {
             last_sensory = now_sensory;
             let _ = stdout.write_fmt(format_args!(
-                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}]\r\n",
-                w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c
+                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}] net=[{},{}]\r\n",
+                w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c
             ));
         }
     }
