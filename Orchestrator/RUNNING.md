@@ -143,6 +143,31 @@ python PureMind_Kernel/send_net_test.py
 # - Thalamic routing: net=[w,w]
 ```
 
+### 5. Host-Кора (WP-12)
+
+Кора вынесена из ядра в host-приложение `cortex` (`D:\Experiment\cortex`,
+Rust std). Оно подключается к QEMU socket-netdev `127.0.0.1:1234` и шлёт
+кадры с EtherType `0x88B5` и magic `PMOS` — ядро отличает их от прочего
+трафика и заворачивает в IPC как `CortexRequest` (отдельный синапс-путь
+`cortex=[w,w]`, не пересекается с сенсорным `net=[w,w]`).
+
+```bash
+# Запуск ядра с сетью (как в разделе 4), затем — Кора:
+cd D:\Experiment\cortex
+cargo run --release -- --count 3 --interval 1000 --payload CORTEX-PING
+
+# Ожидаемый вывод в serial:
+# - net: N packets received, 0 errors, M cortex frames
+# - thalamic routing: ... net=[1,1] cortex=[w,w]
+```
+
+⚠️ socket-netdev принимает **одно** соединение: пока `cortex` держит канал,
+`send_net_test.py` подключиться не сможет (и наоборот). На время теста
+сетевого органа чувств закрывайте `cortex`.
+
+Wire-формат кадра (big-endian, 66 байт) описан в `Orchestrator/CONTEXT.md`
+§4 (блок WP-12) и в `cortex/README.md`.
+
 ## 🐛 Отладка
 
 ### QEMU с отладкой GDB
