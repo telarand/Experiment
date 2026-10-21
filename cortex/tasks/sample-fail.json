@@ -1,0 +1,6 @@
+{
+  "task_id": 2,
+  "command": "cmd /C exit /B 1",
+  "expect": 0,
+  "weight": 1
+}

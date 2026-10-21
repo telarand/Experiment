@@ -1017,6 +1017,27 @@ Host-приложение: `D:\Experiment\cortex` (`cargo build --release`), ф�
 `cortex=[2,3]`; провал (task 8) → `cortex=[3,2]` (у `[11]` 3 → 2). Обучение
 23/23 без регрессии, **без Triple Fault**.
 
+**WP-14 (2026-10-21) — ✅ система задач валидирована в QEMU:**
+`cortex` (host) загружает задачи из JSON-файлов, выполняет их и отправляет
+`TaskResult` в ядро (сигнал 10).
+- Формат задачи: `{"task_id":u32,"command":str,"expect":u32=0,"weight":u32=1}`.
+  Парсер — hand-rolled (std-only, без serde), отказоустойчивый, без паник.
+- CLI: `cortex --task FILE` (одна задача) и `cortex --tasks DIR` (все `*.json`
+  в каталоге); конфликтуют с `--count`, но совместимы с `--interval`.
+- Исполнитель: `cmd /C <command>` через `std::process::Command` →
+  успех = код выхода == `expect`.
+- `build_frame` обобщён: `frame_with_signal_and_payload` принимает signal_type
+  и сырой payload; текст-путь `CortexRequest` (8) сохранён.
+- Каждый `TaskResult`-фрейм: signal_type=10, payload[0]=task_id (мл. байт),
+  payload[1]=success (1/0). Ядро (WP-13) уже принимает и обрабатывает.
+
+Прогон QEMU 2026-10-21: `cortex --tasks cortex\tasks` — task 2 (exit /B 1) →
+success=0 → `cortex=[2,1]`; task 1 (echo ok) → success=1 → `cortex=[3,3]`.
+Обучение 23/23, сетевой путь не затронут, **без Triple Fault**.
+
+Host-приложение: `D:\Experiment\cortex` (`cargo build --release && cargo test` —
+9 тестов, 0 warning'ов). Примеры задач в `cortex\tasks\sample-*.json`.
+
 ---
 
 

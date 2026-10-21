@@ -1,0 +1,6 @@
+{
+  "task_id": 1,
+  "command": "cmd /C echo ok",
+  "expect": 0,
+  "weight": 2
+}
