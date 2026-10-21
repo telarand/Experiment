@@ -1064,6 +1064,88 @@ pub fn net_errors() -> u64 {
     NET_ERRORS.load(Ordering::Relaxed)
 }
 
+// ── WP-12: шлюз host-Коры ─────────────────────────────────────────────────
+//
+// Кадры Cortex отличаются от прочего сетевого трафика своим EtherType и
+// magic-заголовком; шлюз разбирает их и заворачивает в синаптический IPC
+// как `SignalType::CortexRequest` — без бизнес-логики, только транспорт.
+//
+// Раскладка кадра (big-endian, без FCS, минимум 60 байт):
+//   [0..6]   dst MAC = FF:FF:FF:FF:FF:FF (broadcast — иначе RX-фильтр e1000
+//            с BAM не пропустит кадр)
+//   [6..12]  src MAC (не проверяется)
+//   [12..14] EtherType = 0x88B5 (IEEE 802 local experimental)
+//   [14..18] magic "PMOS"
+//   [18]     version = 1
+//   [19]     signal_type = 8 (CortexRequest)
+//   [20..22] reserved
+//   [22..26] source_id u32
+//   [26..30] target_id u32
+//   [30..34] priority u32
+//   [34..66] payload[32]
+/// EtherType кадров Cortex — отличает их от тестового трафика (0x1234).
+const CORTEX_ETHERTYPE: [u8; 2] = [0x88, 0xB5];
+
+/// Magic-заголовок внутри полезной нагрузки кадра Cortex.
+const CORTEX_MAGIC: [u8; 4] = *b"PMOS";
+
+/// Минимальная длина кадра Cortex: 14 (Ethernet) + 20 (заголовок) + 32.
+const CORTEX_FRAME_LEN: usize = 66;
+
+/// Смещение поля payload внутри кадра Cortex.
+const CORTEX_PAYLOAD_OFFSET: usize = 34;
+
+/// Смещение поля priority внутри кадра Cortex.
+const CORTEX_PRIORITY_OFFSET: usize = 30;
+
+/// Счётчик кадров Cortex, дошедших до шлюза (растёт только на валидных
+/// кадрах: EtherType + magic + длина). Главная нить печатает его рост.
+pub static CORTEX_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Читатель счётчика кадров Cortex для главной нити.
+pub fn cortex_frames() -> u64 {
+    CORTEX_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Чтение одного байта из DMA-буфера кадра.
+///
+/// SAFETY: `offset` обязан быть меньше длины принятого кадра, а `buf` —
+/// адресом буфера пакета из RX-дескриптора (≥ 2048 байт).
+unsafe fn frame_byte(buf: usize, offset: usize) -> u8 {
+    unsafe { core::ptr::read_volatile((buf + offset) as *const u8) }
+}
+
+/// Чтение big-endian `u32` из DMA-буфера кадра.
+///
+/// SAFETY: те же требования, что у [`frame_byte`], плюс `offset + 4` в
+/// границах кадра.
+unsafe fn frame_u32_be(buf: usize, offset: usize) -> u32 {
+    unsafe {
+        (frame_byte(buf, offset) as u32) << 24
+            | (frame_byte(buf, offset + 1) as u32) << 16
+            | (frame_byte(buf, offset + 2) as u32) << 8
+            | (frame_byte(buf, offset + 3) as u32)
+    }
+}
+
+/// Проверка «это кадр Cortex?»: длина, EtherType и magic.
+///
+/// SAFETY: `buf` — адрес DMA-буфера пакета, `len` — длина кадра из
+/// дескриптора; чтения не выходят за `min(len, CORTEX_FRAME_LEN)`.
+unsafe fn is_cortex_frame(buf: usize, len: usize) -> bool {
+    if len < CORTEX_FRAME_LEN {
+        return false;
+    }
+    unsafe {
+        frame_byte(buf, 12) == CORTEX_ETHERTYPE[0]
+            && frame_byte(buf, 13) == CORTEX_ETHERTYPE[1]
+            && frame_byte(buf, 14) == CORTEX_MAGIC[0]
+            && frame_byte(buf, 15) == CORTEX_MAGIC[1]
+            && frame_byte(buf, 16) == CORTEX_MAGIC[2]
+            && frame_byte(buf, 17) == CORTEX_MAGIC[3]
+    }
+}
+
 /// Флаг «PCI-пробинг и инициализация кольца выполнены» — один раз за жизнь
 /// нейрона (как `DISK_INIT` у диска): конфигурация PCI и заполнение
 /// дескрипторов идемпотентны, но повторять их на каждом такте незачем.
@@ -1416,29 +1498,55 @@ pub extern "C" fn net_task() {
             // сигнал до Таламуса (почтовый ящик может быть полон).
             NET_PACKETS.fetch_add(1, Ordering::Relaxed);
 
-            // Первые байты кадра — в payload. n ≤ 32, а буфер пакета —
-            // 2048 байт, поэтому чтение buf + k при k < 32 всегда в
-            // границах; цикл вместо среза — чтобы не строить ссылку на
-            // DMA-память (только честный volatile-доступ). Запись через
-            // `get_mut` — индекс динамический, и паника выхода за
-            // границы исключается конструкцией (а не предположением).
+            // WP-12: кадр host-Коры разбирается шлюзом — payload и
+            // приоритет берутся из wire-заголовка, тип сигнала свой
+            // (`CortexRequest`), чтобы Таламус не путал его с сенсорным
+            // вводом. Остальной трафик идёт прежним путём `Data`.
+            // SAFETY: buf — DMA-буфер пакета (2048 байт), len — длина
+            // кадра из дескриптора; все чтения ниже остаются внутри
+            // min(len, CORTEX_FRAME_LEN) ≤ 2048.
+            let cortex = unsafe { is_cortex_frame(buf, len) };
+            if cortex {
+                CORTEX_FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
+
             let mut payload = [0u8; 32];
-            let n = if len < 32 { len } else { 32 };
+            let n = if cortex {
+                // Полезная нагрузка кадра Cortex начинается после
+                // Ethernet- и wire-заголовка.
+                CORTEX_FRAME_LEN - CORTEX_PAYLOAD_OFFSET
+            } else if len < 32 {
+                // Первые байты произвольного кадра — прежнее поведение.
+                len
+            } else {
+                32
+            };
+            let base = if cortex { CORTEX_PAYLOAD_OFFSET } else { 0 };
             let mut k: usize = 0;
             while k < n {
-                // SAFETY: k < 32 ≤ 2048 — внутри буфера пакета.
-                let byte = unsafe { core::ptr::read_volatile((buf + k) as *const u8) };
+                // SAFETY: base + k < CORTEX_FRAME_LEN ≤ len (для Cortex)
+                // либо k < 32 ≤ len и ≤ 2048 — внутри буфера пакета.
+                let byte = unsafe { frame_byte(buf, base + k) };
                 if let Some(slot) = payload.get_mut(k) {
                     *slot = byte;
                 }
                 k += 1;
             }
 
+            let (signal_type, priority) = if cortex {
+                // SAFETY: priority лежит внутри кадра Cortex — длина
+                // проверена `is_cortex_frame` (len ≥ 66 > 34).
+                let prio = unsafe { frame_u32_be(buf, CORTEX_PRIORITY_OFFSET) };
+                (SignalType::CortexRequest, prio)
+            } else {
+                (SignalType::Data, SENSOR_SIGNAL_PRIORITY)
+            };
+
             let msg = SynapseMessage::new(
                 NET_NEURON_ID,
                 THALAMUS_NEURON_ID,
-                SignalType::Data,
-                SENSOR_SIGNAL_PRIORITY,
+                signal_type,
+                priority,
                 payload,
             );
 

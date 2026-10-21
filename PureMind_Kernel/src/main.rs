@@ -122,7 +122,9 @@ static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(Non
 // входящего Data-сообщения (3=COM1, 4=клавиатура, 5=диск, 6=сеть), Кора — по
 // payload[1] гейта. Так Кора видит, какой именно орган сработал.
 // WP-10: добавлен четвёртый орган чувств — сеть (e1000), пара [8]/[9].
-static SYNAPSES: spin::Mutex<[SynapseWeight; 10]> = spin::Mutex::new([
+// WP-12: добавлен путь host-Коры (отдельный от сенсорного сетевого):
+// [10] host-Кора -> Таламус, [11] Таламус -> Кора (cortex-путь).
+static SYNAPSES: spin::Mutex<[SynapseWeight; 12]> = spin::Mutex::new([
     SynapseWeight::new(0, 1), // [0] Ствол -> Таламус
     SynapseWeight::new(1, 2), // [1] Таламус -> Кора (heartbeat)
     SynapseWeight::new(3, 1), // [2] WP-5: COM1-сенсор -> Таламус
@@ -133,6 +135,8 @@ static SYNAPSES: spin::Mutex<[SynapseWeight; 10]> = spin::Mutex::new([
     SynapseWeight::new(1, 2), // [7] WP-9: Таламус -> Кора (disk-путь)
     SynapseWeight::new(6, 1), // [8] WP-10: Сеть -> Таламус
     SynapseWeight::new(1, 2), // [9] WP-10: Таламус -> Кора (net-путь)
+    SynapseWeight::new(6, 1), // [10] WP-12: host-Кора (через сеть) -> Таламус
+    SynapseWeight::new(1, 2), // [11] WP-12: Таламус -> Кора (cortex-путь)
 ]);
 
 pub extern "C" fn noop_task() {
@@ -341,6 +345,27 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         );
                         let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
                     }
+                    SignalType::CortexRequest => {
+                        // WP-12: запрос от host-Коры (шлюз сети разобрал
+                        // кадр 0x88B5 и завернул его в IPC). Это не
+                        // сенсорный ввод: payload — произвольные данные
+                        // Коры, поэтому фильтр `payload[0] == 0` здесь не
+                        // применяется. Путь отдельный — пара [10]/[11],
+                        // чтобы не смешивать Кору с сетевым органом чувств.
+                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[10].strengthen();
+                            10 + syn[10].weight
+                        } else {
+                            10
+                        };
+                        if let Some(s) = SCHEDULER.lock().as_mut() {
+                            s.wake_up(2);
+                        }
+                        let gate_msg = SynapseMessage::new(
+                            1, 2, SignalType::CortexRequest, dynamic_priority, msg.payload,
+                        );
+                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                    }
                     // Шум (Interrupt/SystemRequest/Homeostasis/Emergency и
                     // прочее) — подавляется: Таламус не пускает мусор в Кору.
                     _ => {}
@@ -387,6 +412,16 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         };
                         if let Some(mut syn) = SYNAPSES.try_lock() {
                             syn[gate_syn].strengthen();
+                        }
+                    }
+                    SignalType::CortexRequest => {
+                        // WP-12: запрос host-Коры дошёл до Коры через
+                        // Таламус — укрепляем cortex-путь [11]. Это
+                        // отдельная пара от сенсорного сетевого пути:
+                        // запрос Коры — не «орган чувств», а её
+                        // собственная линия связи.
+                        if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[11].strengthen();
                         }
                     }
                     _ => {}
@@ -637,13 +672,16 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     // WP-10: счётчик принятых сетевых пакетов для диагностики (печать только
     // при росте — тот же принцип, что у остальных счётчиков органов чувств).
     let mut last_packets = 0u64;
+    // WP-12: счётчик кадров host-Коры (EtherType 0x88B5 + magic "PMOS").
+    let mut last_cortex_frames = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
     // WP-9: сенсорных путей теперь три — по одному на орган чувств
     // (COM1/kbd/disk), каждый — пара синапсов. Печать только при росте
     // любого из них: так видна реакция контура на ввод и видно, **какой**
     // орган сработал (его путь укрепляется отдельно от остальных).
     // WP-10: путей четыре — добавлен сетевой (пара [8]/[9]).
-    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
+    // WP-12: пятый путь — host-Кора (пара [10]/[11]).
+    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
     loop {
         // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
         // заливать serial плотным потоком диагностики.
@@ -722,13 +760,18 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // WP-10: реакция на сетевой ввод. Счётчик растёт на каждый кадр,
         // прошедший RX-фильтр e1000 (broadcast по BAM); инициализация NIC
         // и любые неудачи считаются отдельно в `net_errors`.
+        // WP-12: отдельно считаются кадры host-Коры (EtherType 0x88B5 +
+        // magic "PMOS") — видно, что шлюз распознал именно их.
         let packets = crate::sensors::net_packets();
-        if packets != last_packets {
+        let cortex_frames = crate::sensors::cortex_frames();
+        if packets != last_packets || cortex_frames != last_cortex_frames {
             last_packets = packets;
+            last_cortex_frames = cortex_frames;
             let _ = stdout.write_fmt(format_args!(
-                "net: {} packets received, {} errors\r\n",
+                "net: {} packets received, {} errors, {} cortex frames\r\n",
                 packets,
-                crate::sensors::net_errors()
+                crate::sensors::net_errors(),
+                cortex_frames
             ));
         }
 
@@ -738,21 +781,39 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // WP-9: путей три, и каждый укрепляется независимо — по весам видно,
         // какой орган в данный момент генерирует ввод.
         // WP-10: путей четыре — добавлен сетевой (пара [8]/[9]).
-        let (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c) = {
+        // WP-12: пятый путь — host-Кора (пара [10]/[11]).
+        let (
+            w_com_t, w_t_com_c,
+            w_kbd_t, w_t_kbd_c,
+            w_disk_t, w_t_disk_c,
+            w_net_t, w_t_net_c,
+            w_cx_t, w_t_cx_c,
+        ) = {
             let syn = SYNAPSES.lock();
             (
                 syn[2].weight, syn[3].weight, // COM1
                 syn[4].weight, syn[5].weight, // клавиатура
                 syn[6].weight, syn[7].weight, // диск
                 syn[8].weight, syn[9].weight, // сеть
+                syn[10].weight, syn[11].weight, // host-Кора
             )
         };
-        let now_sensory = (w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c);
+        let now_sensory = (
+            w_com_t, w_t_com_c,
+            w_kbd_t, w_t_kbd_c,
+            w_disk_t, w_t_disk_c,
+            w_net_t, w_t_net_c,
+            w_cx_t, w_t_cx_c,
+        );
         if now_sensory != last_sensory {
             last_sensory = now_sensory;
             let _ = stdout.write_fmt(format_args!(
-                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}] net=[{},{}]\r\n",
-                w_com_t, w_t_com_c, w_kbd_t, w_t_kbd_c, w_disk_t, w_t_disk_c, w_net_t, w_t_net_c
+                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}] net=[{},{}] cortex=[{},{}]\r\n",
+                w_com_t, w_t_com_c,
+                w_kbd_t, w_t_kbd_c,
+                w_disk_t, w_t_disk_c,
+                w_net_t, w_t_net_c,
+                w_cx_t, w_t_cx_c
             ));
         }
     }

@@ -1,0 +1,11 @@
+[package]
+name = "cortex"
+version = "0.1.0"
+edition = "2021"
+description = "Cortex host process for PureMind OS - sends CortexRequest frames to a QEMU guest over a socket netdev"
+
+[dependencies]
+
+[[bin]]
+name = "cortex"
+path = "src/main.rs"
