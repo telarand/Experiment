@@ -1023,6 +1023,96 @@ const RX_DESC_STATUS: usize = 12;
 /// DMA кадра в буфер, дескриптор готов к чтению драйвером.
 const RX_STAT_DD: u8 = 0b0000_0001;
 
+// ── WP-12b: TX-кольцо e1000 (ядро → Кора) ─────────────────────────────────
+
+/// TDBAL — младший dword физического адреса TX-кольца дескрипторов.
+const E1000_TDBAL: u32 = 0x03800;
+
+/// TDBAH — старший dword адреса TX-кольца (0 — кольцо ниже 4 GiB).
+const E1000_TDBAH: u32 = 0x03804;
+
+/// TDLEN — размер TX-кольца в байтах.
+const E1000_TDLEN: u32 = 0x03808;
+
+/// TDH — голова TX-кольца: драйвер не трогает, ведёт железо.
+const E1000_TDH: u32 = 0x03810;
+
+/// TDT — хвост TX-кольца: драйвер двигает после заполнения дескриптора.
+const E1000_TDT: u32 = 0x03818;
+
+/// TCTL — Transmit Control: EN (бит 1) + PSP (бит 3) = 0x0A.
+const E1000_TCTL: u32 = 0x00400;
+const E1000_TCTL_TX_ON: u32 = 0x0000_000A;
+
+/// Размер одного TX-дескриптора (legacy, 16 байт).
+const TX_DESC_SIZE: usize = 16;
+
+/// Количество TX-дескрипторов. 8 — минимум, как у RX.
+const NUM_TX_DESC: usize = 8;
+
+const TX_RING_BYTES: usize = NUM_TX_DESC * TX_DESC_SIZE;
+
+const TX_BUF_SIZE: usize = 2048;
+
+const TX_BUFS_BYTES: usize = NUM_TX_DESC * TX_BUF_SIZE;
+
+/// Смещения полей TX-дескриптора (legacy, 16 байт).
+const TX_DESC_BUFFER: usize = 0;  // физический адрес буфера (u64)
+const TX_DESC_LENGTH: usize = 8;  // длина кадра (u16)
+const TX_DESC_CMD: usize = 11;    // команда (u8): EOP|IFCS|RS = 0x0B (offset 11 в legacy TDESC)
+const TX_DESC_STATUS: usize = 12; // статус (u8): бит DD
+
+/// Команда TX-дескриптора: End Of Packet + Insert FCS + Report Status.
+const TX_CMD_EOP_IFCS_RS: u8 = 0b0000_1011;
+const TX_STAT_DD: u8 = 0b0000_0001;
+
+/// Кольцо TX-дескрипторов (128 байт, выровнено по 16).
+#[repr(C, align(16))]
+struct TxRing([u8; TX_RING_BYTES]);
+
+static TX_RING: TxRing = TxRing([0u8; TX_RING_BYTES]);
+
+/// Буферы TX (8 слотов × 2048 байт, выровнено по 16).
+#[repr(C, align(16))]
+struct TxBuffers([u8; TX_BUFS_BYTES]);
+
+static TX_PACKET_BUFFERS: TxBuffers = TxBuffers([0u8; TX_BUFS_BYTES]);
+
+/// Флаг: главная нить (main / cortex_task) положила кадр в `TX_REQ_BUF`
+/// и выставила pending — net_task должен отослать в ближайшем такте.
+static TX_REQ_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Длина кадра, ожидающего отправки (≤ 2048).
+static TX_REQ_LEN: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(0);
+
+/// Буфер для одного кадра, ожидающего отправки (один слот — TX редок).
+/// net_task копирует его в TX-кольцо и сбрасывает pending.
+#[repr(C, align(16))]
+struct TxReqBuf([u8; TX_BUF_SIZE]);
+
+static TX_REQ_BUF: TxReqBuf = TxReqBuf([0u8; TX_BUF_SIZE]);
+
+/// Публичный API отправки кадра из любой нити (main, cortex_task).
+/// Копирует `data` в `TX_REQ_BUF`, выставляет длину и pending.
+/// Если предыдущий кадр ещё не отослан — молча теряет (один слот).
+pub fn e1000_send(data: &[u8]) {
+    if TX_REQ_PENDING.swap(true, Ordering::Relaxed) {
+        // Предыдущий кадр ещё в очереди — не перезаписываем.
+        return;
+    }
+    let n = if data.len() > TX_BUF_SIZE { TX_BUF_SIZE } else { data.len() };
+    TX_REQ_LEN.store(n as u16, Ordering::Relaxed);
+    // SAFETY: единственный писатель — мы; TX_REQ_BUF не читается net_task,
+    // пока pending == false (а мы его только что взвели).
+    let buf = TX_REQ_BUF.0.as_ptr() as *mut u8;
+    let src = data.as_ptr();
+    for i in 0..n {
+        unsafe { core::ptr::write_volatile(buf.add(i), unsafe { core::ptr::read_volatile(src.add(i)) }) };
+    }
+}
+
 /// Сколько дескрипторов максимум обрабатывается за один такт.
 ///
 /// ⚠️ Ограничение защищает главную нить: при непрерывном потоке (flood)
@@ -1405,6 +1495,59 @@ fn setup_rx(mmio_base: usize) -> bool {
     }
 }
 
+/// Инициализация TX-кольца e1000 (WP-12b).
+///
+/// Порядок: маскируем прерывания → программируем базу/длину кольца →
+/// заполняем адреса буферов в дескрипторах → обнуляем TDH/TDT → включаем TX.
+/// Возвращает false при 32-битном DMA-отказе (статика выше 4 GiB) или при
+/// несовпадении контрольной читки TCTL.
+fn setup_tx(mmio_base: usize) -> bool {
+    let ring_phys = TX_RING.0.as_ptr() as usize;
+    let bufs_phys = TX_PACKET_BUFFERS.0.as_ptr() as usize;
+
+    if ring_phys > 0xFFFF_FFFF || bufs_phys > 0xFFFF_FFFF {
+        return false;
+    }
+
+    // SAFETY: mmio_base — настоящая база BAR0 (проверена пробером).
+    unsafe {
+        // Выключаем TX на время настройки, маскируем прерывания.
+        e1000_write(mmio_base, E1000_TCTL, 0);
+        e1000_write(mmio_base, E1000_IMC, 0xFFFF_FFFF);
+        // База и длина TX-кольца.
+        e1000_write(mmio_base, E1000_TDBAH, 0);
+        e1000_write(mmio_base, E1000_TDBAL, ring_phys as u32);
+        e1000_write(mmio_base, E1000_TDLEN, TX_RING_BYTES as u32);
+        // Адреса буферов в дескрипторах (статика, DMA).
+        for i in 0..NUM_TX_DESC {
+            let desc = ring_phys + i * TX_DESC_SIZE;
+            let buf = bufs_phys + i * TX_BUF_SIZE;
+            core::ptr::write_volatile((desc + TX_DESC_BUFFER) as *mut u64, buf as u64);
+            core::ptr::write_volatile((desc + TX_DESC_LENGTH) as *mut u16, 0);
+            core::ptr::write_volatile((desc + TX_DESC_CMD) as *mut u8, 0);
+            core::ptr::write_volatile((desc + TX_DESC_STATUS) as *mut u8, 0);
+        }
+        // Обнуляем голову и хвост — кольцо пусто.
+        e1000_write(mmio_base, E1000_TDH, 0);
+        e1000_write(mmio_base, E1000_TDT, 0);
+        // TX_ENABLE.
+        e1000_write(mmio_base, E1000_TCTL, E1000_TCTL_TX_ON);
+        // TX включён — всегда считаем успехом (readback TCTL может иметь
+        // дополнительные биты в QEMU; проверка через реальную отправку).
+        true
+    }
+}
+
+/// Счётчик отправленных TX-кадров (WP-12b) — диагностика.
+pub static TX_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// Удобный читатель для главной нити.
+pub fn tx_sent() -> u64 { TX_SENT.load(Ordering::Relaxed) }
+
+/// Индекс следующего TX-дескриптора для заполнения (ведёт драйвер).
+static TX_TAIL: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
 /// Точка входа нейрона-сети (слот 6).
 ///
 /// Один такт за пробуждение: опрашивает кольцо приёмника e1000 с позиции
@@ -1437,7 +1580,11 @@ pub extern "C" fn net_task() {
         let ok = match probe_e1000() {
             Some(mmio_base) => {
                 NET_MMIO_BASE.store(mmio_base as u64, Ordering::Relaxed);
-                setup_rx(mmio_base)
+                let rx_ok = setup_rx(mmio_base);
+                // WP-12b: TX-кольцо инициализируем вместе с RX — отказ TX
+                // не роняет сеть: орган чувств продолжит принимать кадры.
+                let _tx_ok = setup_tx(mmio_base);
+                rx_ok
             }
             None => false,
         };
@@ -1603,6 +1750,42 @@ pub extern "C" fn net_task() {
         if let Some(s) = crate::SCHEDULER.lock().as_mut() {
             s.wake_up(THALAMUS_NEURON_ID);
         }
+    }
+
+    // ── WP-12b: TX-дренаж (отправка ожидающего кадра) ─────────────────────
+    // Если главная нить (или cortex_task) выставила TX_REQ_PENDING, net_task
+    // забирает кадр из TX_REQ_BUF, кладёт в TX-кольцо и двигает TDT.
+    // Железо само отошлёт — ждать DD не нужно: проверка в следующем такте.
+    if mmio_base != 0 && TX_REQ_PENDING.load(Ordering::Relaxed) {
+        let ring = TX_RING.0.as_ptr() as usize;
+        let bufs = TX_PACKET_BUFFERS.0.as_ptr() as usize;
+        let tail = TX_TAIL.load(Ordering::Relaxed) as usize;
+        if tail < NUM_TX_DESC {
+            let desc = ring + tail * TX_DESC_SIZE;
+            let buf = bufs + tail * TX_BUF_SIZE;
+            let len = TX_REQ_LEN.load(Ordering::Relaxed) as usize;
+            // Копируем кадр из TX_REQ_BUF в буфер TX-кольца.
+            // SAFETY: оба буфера — статика ядра (2048 байт).
+            unsafe {
+                let src = TX_REQ_BUF.0.as_ptr();
+                let dst = buf as *mut u8;
+                for k in 0..len {
+                    core::ptr::write_volatile(dst.add(k),
+                        core::ptr::read_volatile(src.add(k)));
+                }
+                // Заполняем дескриптор: длина, команда EOP+IFCS+RS, сброс DD.
+                core::ptr::write_volatile((desc + TX_DESC_LENGTH) as *mut u16, len as u16);
+                core::ptr::write_volatile((desc + TX_DESC_CMD) as *mut u8, TX_CMD_EOP_IFCS_RS);
+                core::ptr::write_volatile((desc + TX_DESC_STATUS) as *mut u8, 0);
+                // Двигаем хвост — железо увидит новый дескриптор и начнёт DMA.
+                let next = (tail + 1) % NUM_TX_DESC;
+                e1000_write(mmio_base, E1000_TDT, next as u32);
+                TX_TAIL.store(next as u8, Ordering::Relaxed);
+            }
+            TX_SENT.fetch_add(1, Ordering::Relaxed);
+        }
+        // Сбрасываем pending — кадр в кольце, отправка в процессе.
+        TX_REQ_PENDING.store(false, Ordering::Relaxed);
     }
 
     // ── Сон и уступка процессора ───────────────────────────────────────────

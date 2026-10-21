@@ -709,6 +709,8 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     let mut last_packets = 0u64;
     // WP-12: счётчик кадров host-Коры (EtherType 0x88B5 + magic "PMOS").
     let mut last_cortex_frames = 0u64;
+    // WP-12b: счётчик отправленных TX-кадров.
+    let mut last_tx_sent = 0u64;
     // WP-5: базовые веса сенсорных синапсов — 1/1 (SynapseWeight::new).
     // WP-9: сенсорных путей теперь три — по одному на орган чувств
     // (COM1/kbd/disk), каждый — пара синапсов. Печать только при росте
@@ -799,14 +801,17 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         // magic "PMOS") — видно, что шлюз распознал именно их.
         let packets = crate::sensors::net_packets();
         let cortex_frames = crate::sensors::cortex_frames();
-        if packets != last_packets || cortex_frames != last_cortex_frames {
+        let tx_sent = crate::sensors::tx_sent();
+        if packets != last_packets || cortex_frames != last_cortex_frames || tx_sent != last_tx_sent {
             last_packets = packets;
             last_cortex_frames = cortex_frames;
+            last_tx_sent = tx_sent;
             let _ = stdout.write_fmt(format_args!(
-                "net: {} packets received, {} errors, {} cortex frames\r\n",
+                "net: {} packets received, {} errors, {} cortex frames, TX {} sent\r\n",
                 packets,
                 crate::sensors::net_errors(),
-                cortex_frames
+                cortex_frames,
+                tx_sent
             ));
         }
 
