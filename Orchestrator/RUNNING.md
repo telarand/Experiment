@@ -168,6 +168,33 @@ cargo run --release -- --count 3 --interval 1000 --payload CORTEX-PING
 Wire-формат кадра (big-endian, 66 байт) описан в `Orchestrator/CONTEXT.md`
 §4 (блок WP-12) и в `cortex/README.md`.
 
+### 6. Стресс-тест и полный цикл обучения (WP-15)
+
+Связка «загрузка ядра → сенсоры → host-Кора → задачи → обратная связь»:
+
+```bash
+# 1. Загрузка ядра с сетью (как в разделе 4 или 5)
+# 2. Стресс-тест: 4 JSON-задачи (3 успеха + 1 провал)
+cd D:\Experiment\cortex
+cargo run --release -- --tasks D:\Experiment\.qwen\tmp\stress_tasks --interval 1000
+
+# Ожидаемый вывод в serial:
+# - thalamic routing: ... cortex=[5,6]
+# - (baseline cortex=[1,1] → каждая задача: +1/[10] через Таламус,
+#   успех +2/[11], провал -1/[11])
+```
+
+Стресс-задачи создаются вручную (формат JSON — см. `cortex/README.md`) или
+используются примеры `cortex/tasks/sample-*.json`. Типичный набор:
+```json
+{"task_id":1,"command":"cmd /C echo stress_ok","expect":0}
+{"task_id":2,"command":"cmd /C exit /B 0","expect":0}
+{"task_id":3,"command":"cmd /C exit /B 1","expect":0}
+{"task_id":4,"command":"cmd /C echo chain_ok && echo done","expect":0}
+```
+Первый провал (`task 3`) ослабит путь `[11]` на 1; остальные успехи
+усилят его на 2 каждый — итого cortex=[5,6].
+
 ## 🐛 Отладка
 
 ### QEMU с отладкой GDB
