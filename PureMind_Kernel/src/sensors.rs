@@ -1098,6 +1098,10 @@ const CORTEX_PAYLOAD_OFFSET: usize = 34;
 /// Смещение поля priority внутри кадра Cortex.
 const CORTEX_PRIORITY_OFFSET: usize = 30;
 
+/// Смещение поля signal_type внутри кадра Cortex (WP-13: 8 = запрос Коры,
+/// 10 = результат задачи).
+const CORTEX_SIGNAL_OFFSET: usize = 19;
+
 /// Счётчик кадров Cortex, дошедших до шлюза (растёт только на валидных
 /// кадрах: EtherType + magic + длина). Главная нить печатает его рост.
 pub static CORTEX_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -1534,10 +1538,18 @@ pub extern "C" fn net_task() {
             }
 
             let (signal_type, priority) = if cortex {
-                // SAFETY: priority лежит внутри кадра Cortex — длина
-                // проверена `is_cortex_frame` (len ≥ 66 > 34).
+                // SAFETY: priority и signal_type лежат внутри кадра Cortex —
+                // длина проверена `is_cortex_frame` (len ≥ 66 > 34).
                 let prio = unsafe { frame_u32_be(buf, CORTEX_PRIORITY_OFFSET) };
-                (SignalType::CortexRequest, prio)
+                let wire_signal = unsafe { frame_byte(buf, CORTEX_SIGNAL_OFFSET) };
+                // WP-13: Кора шлёт два вида сигналов — запрос (8) и
+                // результат задачи (10). Неизвестное значение трактуем как
+                // запрос: консервативно, контур не ломается.
+                let mapped = match wire_signal {
+                    10 => SignalType::TaskResult,
+                    _ => SignalType::CortexRequest,
+                };
+                (mapped, prio)
             } else {
                 (SignalType::Data, SENSOR_SIGNAL_PRIORITY)
             };

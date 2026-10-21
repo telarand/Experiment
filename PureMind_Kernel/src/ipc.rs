@@ -25,6 +25,7 @@ pub enum SignalType {
     SensoryGate = 7,     // Сенсорный сигнал, прошедший фильтр Таламуса (WP-5)
     CortexRequest = 8,   // Запрос от host-Коры по сети (WP-12)
     CortexSignal = 9,    // Ответ ядра host-Коре (WP-12, фаза Б — TX)
+    TaskResult = 10,     // Результат задачи от Коры: payload[0]=task_id, [1]=успех (WP-13)
 }
 
 /// Структура сообщения (Синапс)
@@ -74,6 +75,18 @@ impl SynapseWeight {
         self.activation_count += 1;
         // Вес растет логарифмически или линейно в зависимости от активаций
         self.weight += 1;
+    }
+
+    /// Направленная корректировка веса (WP-13): `delta > 0` — укрепление,
+    /// `delta < 0` — ослабление. Вес не опускается ниже 1: связь не рвётся,
+    /// просто становится минимальной (иначе провал задачи «убивал» бы путь).
+    pub fn adjust(&mut self, delta: i32) {
+        if delta >= 0 {
+            self.weight = self.weight.saturating_add(delta as u32);
+        } else {
+            let magnitude = delta.unsigned_abs();
+            self.weight = self.weight.saturating_sub(magnitude).max(1);
+        }
     }
 }
 

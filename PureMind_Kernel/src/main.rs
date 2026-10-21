@@ -366,6 +366,25 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         );
                         let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
                     }
+                    SignalType::TaskResult => {
+                        // WP-13: результат задачи от host-Коры. Тот же
+                        // транспорт, что у запроса, но payload несёт
+                        // `task_id` и флаг успеха — Таламус их не
+                        // интерпретирует, только доставляет в Кору.
+                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
+                            syn[10].strengthen();
+                            10 + syn[10].weight
+                        } else {
+                            10
+                        };
+                        if let Some(s) = SCHEDULER.lock().as_mut() {
+                            s.wake_up(2);
+                        }
+                        let gate_msg = SynapseMessage::new(
+                            1, 2, SignalType::TaskResult, dynamic_priority, msg.payload,
+                        );
+                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                    }
                     // Шум (Interrupt/SystemRequest/Homeostasis/Emergency и
                     // прочее) — подавляется: Таламус не пускает мусор в Кору.
                     _ => {}
@@ -422,6 +441,22 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         // собственная линия связи.
                         if let Some(mut syn) = SYNAPSES.try_lock() {
                             syn[11].strengthen();
+                        }
+                    }
+                    SignalType::TaskResult => {
+                        // WP-13: цикл обучения. payload[0] — task_id,
+                        // payload[1] — успех (ненулевой = успех). Успех
+                        // укрепляет cortex-путь, провал ослабляет (но не
+                        // ниже 1 — связь не рвётся). task_id пока не
+                        // адресует отдельный синапс: карта «задача → путь»
+                        // появится вместе с системой задач (WP-14).
+                        let success = msg.payload[1] != 0;
+                        if let Some(mut syn) = SYNAPSES.try_lock() {
+                            if success {
+                                syn[11].adjust(2);
+                            } else {
+                                syn[11].adjust(-1);
+                            }
                         }
                     }
                     _ => {}
