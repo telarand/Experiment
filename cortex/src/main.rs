@@ -14,7 +14,7 @@
 //! every frame.
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process;
@@ -37,6 +37,11 @@ const DEFAULT_PRIORITY: u32 = 10;
 /// QEMU may not be listening yet, so keep retrying for ~30 s.
 const CONNECT_ATTEMPTS: u32 = 60;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// How long to wait for the kernel's reply frame before failing in
+/// `--receive` mode. The kernel polls e1000 and wakes the cortex neuron on
+/// the scheduler's tick, so a couple of seconds is a comfortable budget.
+const RX_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Wire format
@@ -92,6 +97,9 @@ struct Config {
     /// True only if `--count` was explicitly given (default is not an action
     /// conflict).
     count_specified: bool,
+    /// `--receive` mode: send request frame(s), then read and print the
+    /// kernel's CortexSignal response(s) on the same TCP connection.
+    receive: bool,
 }
 
 impl Default for Config {
@@ -108,6 +116,7 @@ impl Default for Config {
             task_file: None,
             tasks_dir: None,
             count_specified: false,
+            receive: false,
         }
     }
 }
@@ -156,6 +165,7 @@ impl Config {
                 "--priority" => cfg.priority = parse_u32("--priority", &value("--priority")?)?,
                 "--task" => cfg.task_file = Some(value("--task")?),
                 "--tasks" => cfg.tasks_dir = Some(value("--tasks")?),
+                "--receive" => cfg.receive = true,
                 "--help" | "-h" => {
                     print_usage();
                     process::exit(0);
@@ -534,6 +544,8 @@ fn run(cfg: &Config) -> Result<(), String> {
 
     if cfg.in_task_mode() {
         run_tasks(cfg, &mut stream)
+    } else if cfg.receive {
+        run_receive(cfg, &mut stream)
     } else {
         run_frames(cfg, &mut stream)
     }
@@ -600,6 +612,105 @@ fn run_tasks(cfg: &Config, stream: &mut TcpStream) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Receive mode: send a `CortexRequest`, then read the kernel's
+/// `CortexSignal` reply on the same connection and print it. Repeats
+/// `--count` times with an `--interval` delay.
+fn run_receive(cfg: &Config, stream: &mut TcpStream) -> Result<(), String> {
+    let addr = cfg.addr();
+    let request = build_frame(cfg);
+
+    // A missing reply must not hang forever — fail clearly after a timeout.
+    stream
+        .set_read_timeout(Some(RX_TIMEOUT))
+        .map_err(|e| format!("failed to set read timeout: {e}"))?;
+
+    for i in 1..=cfg.count {
+        send_frame_labelled(
+            stream,
+            &addr,
+            &request,
+            &format!("request {i}/{}", cfg.count),
+        )?;
+        println!(
+            "cortex: request {}/{} sent (payload=\"{}\")",
+            i, cfg.count, cfg.payload_text
+        );
+
+        let resp = read_frame(stream).map_err(|e| format!("waiting for reply {i}: {e}"))?;
+        print_reply(i, cfg.count, &resp);
+
+        if i < cfg.count && cfg.interval_ms > 0 {
+            thread::sleep(Duration::from_millis(cfg.interval_ms));
+        }
+    }
+
+    Ok(())
+}
+
+/// Read one `[4-byte BE length][frame]` record from the socket.
+fn read_frame(stream: &mut TcpStream) -> Result<[u8; FRAME_LEN], String> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read length prefix: {e}"))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len != FRAME_LEN {
+        return Err(format!("unexpected frame length {len} (expected {FRAME_LEN})"));
+    }
+    let mut frame = [0u8; FRAME_LEN];
+    stream
+        .read_exact(&mut frame)
+        .map_err(|e| format!("read frame body: {e}"))?;
+    Ok(frame)
+}
+
+/// Decode the fixed fields of a `CortexSignal` reply frame.
+///
+/// Returns `(signal, source_id, target_id, priority, payload)` where the
+/// payload is stripped to the leading non-NUL, printable bytes.
+fn decode_reply(frame: &[u8; FRAME_LEN]) -> (u8, u32, u32, u32, String) {
+    let signal = frame[OFF_SIGNAL];
+    let source = u32::from_be_bytes([
+        frame[OFF_SOURCE_ID],
+        frame[OFF_SOURCE_ID + 1],
+        frame[OFF_SOURCE_ID + 2],
+        frame[OFF_SOURCE_ID + 3],
+    ]);
+    let target = u32::from_be_bytes([
+        frame[OFF_TARGET_ID],
+        frame[OFF_TARGET_ID + 1],
+        frame[OFF_TARGET_ID + 2],
+        frame[OFF_TARGET_ID + 3],
+    ]);
+    let priority = u32::from_be_bytes([
+        frame[OFF_PRIORITY],
+        frame[OFF_PRIORITY + 1],
+        frame[OFF_PRIORITY + 2],
+        frame[OFF_PRIORITY + 3],
+    ]);
+    let payload: String = frame[OFF_PAYLOAD..OFF_PAYLOAD + PAYLOAD_LEN]
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    (signal, source, target, priority, payload)
+}
+
+/// Decode and print a `CortexSignal` reply frame.
+fn print_reply(index: u32, total: u32, frame: &[u8; FRAME_LEN]) {
+    let (signal, source, target, priority, payload) = decode_reply(frame);
+    println!(
+        "cortex: reply {}/{}: signal={}, source={}, target={}, priority={}, payload=\"{}\"",
+        index, total, signal, source, target, priority, payload
+    );
 }
 
 /// Resolve the ordered list of task file paths: a single `--task` file, or
@@ -713,13 +824,15 @@ ACTION MODES (mutually exclusive):
     --count N       frames to send                          [default: {count}]
     --task FILE     run one JSON task file, send a TaskResult, exit
     --tasks DIR     run every *.json in DIR sequentially, one TaskResult each
+    --receive       send CortexRequest(s), read the kernel's CortexSignal
+                    reply on the same connection (with --count/--payload)
 
 FRAME OPTIONS:
     --host H        TCP host of the QEMU socket netdev      [default: {host}]
     --port P        TCP port of the QEMU socket netdev      [default: {port}]
     --interval MS   delay between frames, milliseconds      [default: {interval}]
     --payload TEXT  text placed into payload[0..32]         [default: {payload}]
-                    (frame mode only)
+                    (frame/receive modes)
     --source ID     source_id (host logical id, u32 BE)     [default: {source}]
     --target ID     target_id (1 = Thalamus, u32 BE)        [default: {target}]
     --priority P    priority (u32 BE)                       [default: {priority}]
@@ -846,5 +959,34 @@ mod tests {
         assert_eq!(g[OFF_SIGNAL], SIGNAL_TASK_RESULT);
         assert_eq!(g[OFF_PAYLOAD + PAYLOAD_TASK_ID], 3);
         assert_eq!(g[OFF_PAYLOAD + PAYLOAD_SUCCESS], 0);
+    }
+
+    #[test]
+    fn decode_reply_fields_and_payload() {
+        // Build a reply-shaped frame the way the kernel sends it: signal=9,
+        // source=2, target=0, priority=20, payload="PMOS-RX-ECHO".
+        let mut f = [0u8; FRAME_LEN];
+        f[OFF_SIGNAL] = 9; // CortexSignal
+        f[OFF_SOURCE_ID..OFF_SOURCE_ID + 4].copy_from_slice(&2u32.to_be_bytes());
+        f[OFF_TARGET_ID..OFF_TARGET_ID + 4].copy_from_slice(&0u32.to_be_bytes());
+        f[OFF_PRIORITY..OFF_PRIORITY + 4].copy_from_slice(&20u32.to_be_bytes());
+        f[OFF_PAYLOAD..OFF_PAYLOAD + 12].copy_from_slice(b"PMOS-RX-ECHO");
+
+        let (signal, source, target, priority, payload) = decode_reply(&f);
+        assert_eq!(signal, 9);
+        assert_eq!(source, 2);
+        assert_eq!(target, 0);
+        assert_eq!(priority, 20);
+        assert_eq!(payload, "PMOS-RX-ECHO");
+    }
+
+    #[test]
+    fn decode_reply_trims_nul_and_marks_nonprintable() {
+        let mut f = [0u8; FRAME_LEN];
+        f[OFF_PAYLOAD..OFF_PAYLOAD + 4].copy_from_slice(b"AB\x00C");
+        f[OFF_PAYLOAD + 4] = 0x07; // BEL -> non-printable
+        let (_, _, _, _, payload) = decode_reply(&f);
+        // NUL terminates; the BEL after it is never reached.
+        assert_eq!(payload, "AB");
     }
 }

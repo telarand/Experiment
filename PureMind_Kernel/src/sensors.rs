@@ -1044,6 +1044,19 @@ const E1000_TDT: u32 = 0x03818;
 const E1000_TCTL: u32 = 0x00400;
 const E1000_TCTL_TX_ON: u32 = 0x0000_000A;
 
+/// RAL0 — младшие 4 байта MAC-адреса e1000 (Receive Address Low, младший
+/// байт регистра — MAC[0]). Нужен, чтобы TX-кадр нёс настоящий src MAC.
+const E1000_RAL0: u32 = 0x05400;
+
+/// RAH0 — старшие 2 байта MAC (биты 15..0 = MAC[4..5]); бит 31 — AV
+/// (адрес валиден). Для src MAC читаются только младшие 16 бит.
+const E1000_RAH0: u32 = 0x05404;
+
+/// Значение `SignalType::CortexSignal` в wire-заголовке (ответ ядра
+/// host-Коре). Дублируем дискриминант в виде числа — sensors.rs не
+/// импортирует SignalType, чтобы не тянуть IPC-типы в модуль органов.
+const CORTEX_SIGNAL_SIGNAL: u8 = 9;
+
 /// Размер одного TX-дескриптора (legacy, 16 байт).
 const TX_DESC_SIZE: usize = 16;
 
@@ -1111,6 +1124,70 @@ pub fn e1000_send(data: &[u8]) {
     for i in 0..n {
         unsafe { core::ptr::write_volatile(buf.add(i), unsafe { core::ptr::read_volatile(src.add(i)) }) };
     }
+}
+
+/// Прочитать MAC-адрес e1000 из регистров RAL0/RAH0.
+///
+/// RAL0 держит младшие 4 байта (младший байт = MAC[0]), RAH0 — старшие
+/// 2 байта в младших 16 битах. Возвращает 6 байт в порядке on-wire.
+///
+/// # Safety
+///
+/// `mmio_base` обязан быть настоящей базой BAR0 (иначе — чтение мусора).
+unsafe fn read_e1000_mac(mmio_base: usize) -> [u8; 6] {
+    let ral = unsafe { e1000_read(mmio_base, E1000_RAL0) };
+    let rah = unsafe { e1000_read(mmio_base, E1000_RAH0) };
+    [
+        (ral & 0xFF) as u8,
+        ((ral >> 8) & 0xFF) as u8,
+        ((ral >> 16) & 0xFF) as u8,
+        ((ral >> 24) & 0xFF) as u8,
+        (rah & 0xFF) as u8,
+        ((rah >> 8) & 0xFF) as u8,
+    ]
+}
+
+/// Собрать и поставить в TX-очередь ответный кадр `CortexSignal` (ядро →
+/// Кора). Вызывается из любой нити (обычно — `cortex_task`).
+///
+/// Формат — тот же wire-протокол, что у входящих запросов Коры
+/// (EtherType 0x88B5 + magic "PMOS"), но signal_type = 9 (`CortexSignal`),
+/// src MAC — настоящий адрес e1000, source_id = слот Коры (2), target_id =
+/// 0 (хост). Полезная нагрузка — эхо `payload` (32 байта).
+///
+/// Ничего не шлёт, если NIC не проинициализирована (`mmio_base == 0`).
+pub fn send_cortex_signal(payload: &[u8; 32]) {
+    let mmio_base = NET_MMIO_BASE.load(Ordering::Relaxed) as usize;
+    if mmio_base == 0 {
+        return;
+    }
+
+    // SAFETY: mmio_base != 0 — база BAR0 валидна (иначе наша ранняя
+    // проверка уже вышла); RAL0/RAH0 — read-only регистры MAC.
+    let mac = unsafe { read_e1000_mac(mmio_base) };
+
+    let mut frame = [0u8; CORTEX_FRAME_LEN];
+    // dst MAC = broadcast — пройдёт любой хост-приёмник на той же сети.
+    frame[0..6].copy_from_slice(&[0xFFu8; 6]);
+    // src MAC — настоящий адрес e1000 (не фиксированный стенд).
+    frame[6..12].copy_from_slice(&mac);
+    // EtherType 0x88B5 + magic "PMOS" + version 1.
+    frame[12] = CORTEX_ETHERTYPE[0];
+    frame[13] = CORTEX_ETHERTYPE[1];
+    frame[14..18].copy_from_slice(&CORTEX_MAGIC);
+    frame[18] = 1;
+    // signal_type = 9 (CortexSignal).
+    frame[19] = CORTEX_SIGNAL_SIGNAL;
+    // reserved [20..22] — уже 0 (буфер занулён).
+    // source_id = 2 (Кора), target_id = 0 (хост) — big-endian u32.
+    frame[22..26].copy_from_slice(&2u32.to_be_bytes());
+    frame[26..30].copy_from_slice(&0u32.to_be_bytes());
+    // priority — ответ Коры важен для контура.
+    frame[30..34].copy_from_slice(&20u32.to_be_bytes());
+    // payload [34..66] = эхо запроса Коры.
+    frame[34..66].copy_from_slice(payload);
+
+    e1000_send(&frame);
 }
 
 /// Сколько дескрипторов максимум обрабатывается за один такт.

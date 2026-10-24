@@ -442,6 +442,11 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                         if let Some(mut syn) = SYNAPSES.try_lock() {
                             syn[11].strengthen();
                         }
+                        // WP-12b: обратный канал — отвечаем host-Коре
+                        // кадром CortexSignal (эхо запроса). Кадр кладётся
+                        // в TX-очередь, а реальную отправку делает net_task
+                        // в ближайшем такте (см. e1000_send/TX-дренаж).
+                        crate::sensors::send_cortex_signal(&msg.payload);
                     }
                     SignalType::TaskResult => {
                         // WP-13: цикл обучения. payload[0] — task_id,
