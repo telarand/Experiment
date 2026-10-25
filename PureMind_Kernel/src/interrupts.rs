@@ -33,7 +33,6 @@
 use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::VirtAddr;
-use uefi_services;
 
 /// Вектор таймера Local APIC, настроенный прошивкой OVMF (10 мс).
 const TIMER_VECTOR: u8 = 0x20;
@@ -199,8 +198,11 @@ pub extern "x86-interrupt" fn emergency_handler(_stack_frame: InterruptStackFram
             let neuron_id = thread.id;
             // Перезапуск нейрона.
             crate::stem::restart_neuron(thread, sched.global_ticks);
-            // Диагностика.
-            uefi_services::print!("Emergency: neuron {} restarted due to exception\r\n", neuron_id);
+            // Диагностика — напрямую в UART (после отказа от uefi-services
+            // протокол ConOut прошивки недоступен).
+            crate::console::uart_write_str("Emergency: neuron ");
+            crate::console::uart_write_dec(neuron_id as u64);
+            crate::console::uart_write_str(" restarted due to exception\r\n");
         }
     }
 

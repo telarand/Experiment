@@ -105,9 +105,10 @@ mod scheduler;
 mod interrupts;
 mod stem;
 mod allocator;
+mod console;
 mod sensors;
 
-use uefi::prelude::*;
+use crate::console::UartWriter;
 use core::fmt::Write;
 use crate::ipc::{SynapseDispatcher, SynapseMessage, SignalType, SynapseWeight};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
@@ -195,13 +196,16 @@ pub extern "C" fn thread_exit() {
     }
 }
 
-#[entry]
-fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
-    uefi_services::init(&mut system_table).unwrap();
+#[no_mangle]
+pub extern "C" fn efi_main(_image_handle: *mut u8, _system_table: *mut u8) -> usize {
+    kernel_main();
+    0
+}
 
-    let stdout = system_table.stdout();
+fn kernel_main() {
+    let mut stdout = UartWriter;
     let _ = stdout.clear();
-    let _ = stdout.write_fmt(format_args!("Hello, Pure Mind OS! (UEFI Mode)\r\n"));
+    let _ = stdout.write_fmt(format_args!("Hello, Pure Mind OS! (bare-UEFI loader)\r\n"));
     let _ = stdout.write_fmt(format_args!("Kernel successfully awake.\r\n"));
 
     let _ = stdout.write_fmt(format_args!("Initializing Plasticity System...\r\n"));
@@ -584,7 +588,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 let mut sched_guard = SCHEDULER.lock();
                 let mut disp_guard = DISPATCHER.lock();
                 if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
-                    crate::stem::pulse(s, d, &mut *stdout);
+                    crate::stem::pulse(s, d, &mut stdout);
                 }
             }
             // Переключение на нейроны. schedule() — это int 0x40, трамплин
@@ -624,7 +628,7 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 let mut sched_guard = SCHEDULER.lock();
                 let mut disp_guard = DISPATCHER.lock();
                 if let (Some(s), Some(d)) = (sched_guard.as_mut(), disp_guard.as_mut()) {
-                    crate::stem::pulse(s, d, &mut *stdout);
+                    crate::stem::pulse(s, d, &mut stdout);
                 }
             }
             let _ = stdout.write_fmt(format_args!(
@@ -861,5 +865,24 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
                 w_cx_t, w_t_cx_c
             ));
         }
+    }
+}
+
+/// Обработчик паники (стратегия abort, таргет UEFI).
+///
+/// Раньше `#[panic_handler]` поставлял крейт `uefi-services`; после отказа от
+/// него нужно своё: печатаем место паники в UART и останавливаемся.
+#[panic_handler]
+fn panic_handler(info: &core::panic::PanicInfo) -> ! {
+    crate::console::uart_write_str("PANIC");
+    if let Some(loc) = info.location() {
+        crate::console::uart_write_str(" at ");
+        crate::console::uart_write_str(loc.file());
+        crate::console::uart_write_str(":");
+        crate::console::uart_write_dec(loc.line() as u64);
+    }
+    crate::console::uart_write_str("\r\n");
+    loop {
+        core::hint::spin_loop();
     }
 }
