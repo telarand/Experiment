@@ -1444,7 +1444,7 @@ unsafe fn e1000_write(mmio_base: usize, offset: u32, value: u32) {
 ///
 /// Возвращает `None` (без паники — орган чувств не роняет ядро), если
 /// контроллера на шине нет или firmware не назначила BAR (база = 0).
-fn probe_e1000() -> Option<usize> {
+pub fn probe_e1000() -> Option<usize> {
     for dev in 0..32u32 {
         for func in 0..8u32 {
             // SAFETY: чтение конфигурационного регистра по собранному

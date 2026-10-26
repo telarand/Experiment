@@ -106,6 +106,8 @@ mod interrupts;
 mod stem;
 mod allocator;
 mod console;
+mod efi;
+mod paging;
 mod sensors;
 
 use crate::console::UartWriter;
@@ -197,7 +199,58 @@ pub extern "C" fn thread_exit() {
 }
 
 #[no_mangle]
-pub extern "C" fn efi_main(_image_handle: *mut u8, _system_table: *mut u8) -> usize {
+pub extern "C" fn efi_main(image_handle: *mut u8, system_table: *mut u8) -> usize {
+    unsafe {
+        // BootServices-указатель из таблицы системы.
+        let bs = crate::efi::boot_services(system_table);
+
+        // UART — I/O-порты, не зависит от Boot Services: печатаем ещё до EBS.
+        crate::console::uart_write_str("PureMind: GetMemoryMap -> identity-map -> ExitBootServices\r\n");
+
+        // Handoff с retry: карта памяти могла измениться между GetMemoryMap и
+        // ExitBootServices -> прошивка вернёт EFI_INVALID_PARAMETER, повторяем.
+        loop {
+            let map = crate::efi::get_memory_map(bs);
+            crate::console::uart_write_str("PureMind: map key=");
+            crate::console::uart_write_dec(map.key as u64);
+            crate::console::uart_write_str(" desc_size=");
+            crate::console::uart_write_dec(map.descriptor_size as u64);
+            crate::console::uart_write_str(" count=");
+            crate::console::uart_write_dec(map.descriptor_count as u64);
+            crate::console::uart_write_str(" ptr=");
+            crate::console::uart_write_dec(map.descriptor_ptr as usize as u64);
+            crate::console::uart_write_str("\r\n");
+            let pml4_phys = crate::paging::build_identity_map(&map);
+            // e1000 BAR0 — прошивка может не отдать PCI MMIO-окно дескриптором
+            // карты; читаем из PCI config и вмапливаем явно (uncacheable).
+            if let Some(bar0) = crate::sensors::probe_e1000() {
+                crate::console::uart_write_str("PureMind: e1000 BAR0=");
+                crate::console::uart_write_dec(bar0 as u64);
+                crate::console::uart_write_str("\r\n");
+                crate::paging::map_mmio_2m(bar0 as u64);
+            }
+            let status = crate::efi::exit_boot_services(bs, image_handle, map.key);
+
+            if status == crate::efi::EFI_SUCCESS {
+                crate::console::uart_write_str("PureMind: ExitBootServices OK, loading own CR3\r\n");
+                crate::paging::load_cr3(pml4_phys);
+                break;
+            }
+
+            if status != crate::efi::EFI_INVALID_PARAMETER {
+                crate::console::uart_write_str("PureMind: ExitBootServices status=");
+                crate::console::uart_write_dec(status as u64);
+                crate::console::uart_write_str("\r\n");
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            // EFI_INVALID_PARAMETER: map key сменился — повторить цикл handoff.
+        }
+
+        crate::console::uart_write_str("PureMind: on own page tables (VA==PA)\r\n");
+    }
+
     kernel_main();
     0
 }
@@ -875,6 +928,11 @@ fn kernel_main() {
 #[panic_handler]
 fn panic_handler(info: &core::panic::PanicInfo) -> ! {
     crate::console::uart_write_str("PANIC");
+    use core::any::Any;
+    if let Some(msg) = info.payload().downcast_ref::<&'static str>() {
+        crate::console::uart_write_str(": ");
+        crate::console::uart_write_str(msg);
+    }
     if let Some(loc) = info.location() {
         crate::console::uart_write_str(" at ");
         crate::console::uart_write_str(loc.file());
