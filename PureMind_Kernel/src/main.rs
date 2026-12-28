@@ -108,6 +108,7 @@ mod allocator;
 mod console;
 mod efi;
 mod paging;
+mod gdt;
 mod sensors;
 
 use crate::console::UartWriter;
@@ -294,6 +295,10 @@ fn kernel_main() {
                 loop {}
             }
         };
+
+    // WP-18: своя GDT (kernel+user сегменты + TSS). Загружаем ДО IDT —
+    // InterruptManager захватит CS/SS уже из нашей GDT для кадров iretq нитей.
+    let _selectors = crate::gdt::init();
 
     // WP-3: полная 256-векторная IDT + маскировка 8259 (таймер — LAPIC на 0x20).
     crate::interrupts::InterruptManager::init();

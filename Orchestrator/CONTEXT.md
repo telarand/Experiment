@@ -2,7 +2,7 @@
 
 > Этот файл — **точка входа** для погружения в проект. Всё, что здесь описано,
 > **сверено с реальным кодом**, а не только с документацией.
-> Дата сверки: **2026-10-24** (WP-12b — TX e1000, обратный канал Кора↔ядро замкнут).
+> Дата сверки: **2026-11-04** (WP-18a — своя GDT с user-сегментами + TSS; блокер #5 снят в WP-17b).
 >
 > Если между этим файлом и проектными документами возникает расхождение —
 > приоритет у **кода** и у этого файла.
@@ -31,7 +31,7 @@
 | Режим | `no_std`, bare-metal |
 | Таргет | `x86_64-unknown-uefi` |
 | Загрузка | UEFI → OVMF → QEMU |
-| Зависимости | `uefi 0.24`, `uefi-services 0.21`, `x86_64 0.15.5`, `spin 0.9` |
+| Зависимости | `x86_64 0.15.5`, `spin 0.9` (крейты `uefi`/`uefi-services` удалены в WP-17a) |
 | Feature-флаг | `#![feature(abi_x86_interrupt)]` (в `main.rs`) |
 
 **Чего в зависимостях нет и не нужно:** внешний аллокатор
@@ -69,11 +69,22 @@
 | WP-13 | Цикл обучения (TaskResult +2/-1, пол веса 1) | ✅ |
 | WP-14 | Система задач (`cortex --task/--tasks`, JSON) | ✅ |
 | WP-15 | Финальная интеграция, стресс 4 задачи | ✅ |
-| WP-16 | Кора в Ring 3 (пользовательское пространство) | ⛔ paging (#5) |
+| WP-16 | Кора в Ring 3 (пользовательское пространство) | 🔜 разблокирован → WP-18..20 |
+| WP-17a | Отказ от крейтов `uefi`/`uefi-services`: свой `efi_main`, `panic_handler`, консоль на UART 0x3F8 | ✅ 9940e44 |
+| WP-17b | Handoff: `GetMemoryMap` → identity-map → `ExitBootServices` → свой `CR3`; блокер #5 снят | ✅ 808fa9c |
+| WP-18a | Своя GDT: kernel+user сегменты (DPL=3) + TSS (RSP0); ядро грузится на ней | ✅ |
 
-Актуальное состояние `src/`: **7 файлов** — `main.rs`, `ipc.rs`, `scheduler.rs`,
+**Этап VI «Самостоятельное ядро» начат.** Ядро работает на **своих таблицах
+страниц** (identity-map VA==PA, страницы 2 MiB, MMIO uncacheable), Boot Services
+выключены. **WP-18a:** своя GDT с kernel+user сегментами (DPL=3) и TSS (RSP0)
+загружена — ядро грузится на ней без Triple Fault. Осталось: WP-18b (iretq в
+Ring 3 и обратно), WP-19 (syscall/int-шлюз), WP-20 (ELF + `cortex` в Ring 3).
+
+Актуальное состояние `src/`: **11 файлов** — `main.rs`, `ipc.rs`, `scheduler.rs`,
 `stem.rs`, `interrupts.rs`, `allocator.rs`, `sensors.rs` (все органы чувств —
-в `sensors.rs`).
+в `sensors.rs`), `console.rs` (UART 0x3F8), `efi.rs` (структуры UEFI +
+`GetMemoryMap`/`ExitBootServices`), `paging.rs` (identity-map + `load_cr3` +
+`map_mmio_2m`), `gdt.rs` (своя GDT: kernel+user сегменты + TSS).
 
 Детали устройства кода — `CODE_INVENTORY.md`. История QEMU-прогонов по WP —
 `VALIDATION.md`.
@@ -84,7 +95,7 @@
 
 | # | Проблема | Статус | Коротко |
 | :--- | :--- | :--- | :--- |
-| 5 | Paging `CR3` → Triple Fault | ⛔ Отложено | Research-спайк `RESEARCH_PAGING.md`: не «VA≠PA», а запись CR3 при живых Boot Services |
+| 5 | Paging `CR3` → Triple Fault | ✅ Решено (WP-17b) | Причина была не «VA≠PA», а свой CR3 при живых Boot Services. Лечение: `GetMemoryMap` → identity-map → `ExitBootServices` → `mov cr3` |
 | 6 | `sti` → Triple Fault | ✅ | pending LAPIC-тик на not-present гейт; полная 256-векторная IDT |
 
 Подробные инварианты (переключение контекста, ABI MSVC, блокировки при
@@ -116,13 +127,14 @@ D:\Experiment\
 ├── .venv\                                               # виртуальное окружение Python (MCP)
 ├── kernel-master\                                       # Redox OS — референс (чужое)
 ├── PureMind_Kernel\
-│   ├── src\ main.rs, ipc.rs, scheduler.rs, interrupts.rs, stem.rs, allocator.rs, sensors.rs
+│   ├── src\ main.rs, ipc.rs, scheduler.rs, interrupts.rs, stem.rs, allocator.rs,
+│   │        sensors.rs, console.rs, efi.rs, paging.rs, gdt.rs   # 11 файлов
 │   ├── boot_dir\                                        # FAT-диск QEMU (EFI\BOOT\BOOTX64.EFI)
 │   ├── OVMF.fd, run.bat (⚠️ не запускать), qemu_output.log
 │   └── DEBT_AND_FAILURES.md                             # канон аварий — не удалять
 └── Orchestrator\                                        # ← этот хаб
     ├── CONTEXT.md                                       # ТОЧКА ВХОДА (этот файл) — сводка
-    ├── PLAN.md                                          # план: WP-0..WP-16 + статусы
+    ├── PLAN.md                                          # план: WP-0..WP-20 + статусы
     ├── AGENTS.md                                        # режим оркестратора
     ├── RUNNING.md                                       # запуск и тестирование
     ├── RESEARCH_PAGING.md                               # спайк: разблокировка paging #5 → Ring 3

@@ -2,12 +2,28 @@
 
 > Перенесено из `CONTEXT.md` (2026-10-24) при разбиении монолитного хаба.
 
-## 3. Инвентаризация кода (сверено 2026-10-13, после WP-5 — Таламус-Диспетчер)
+## 3. Инвентаризация кода (сверено 2026-11-03, после WP-17b — handoff на свои таблицы)
 
-`PureMind_Kernel/src/` содержит **ровно 7 файлов**:
+`PureMind_Kernel/src/` содержит **ровно 10 файлов**: `main.rs`, `ipc.rs`,
+`scheduler.rs`, `interrupts.rs`, `stem.rs`, `allocator.rs`, `sensors.rs`,
+`console.rs`, `efi.rs`, `paging.rs`.
 
 ### `main.rs`
-- Точка входа `#[entry] fn main(...)`.
+- **Точка входа (WP-17a): `#[no_mangle] pub extern "C" fn efi_main(image_handle,
+  system_table) -> usize`** — рукописный EFIAPI-вход вместо `#[entry]` из
+  `uefi`-крейта. Делает handoff (WP-17b) и вызывает `kernel_main()`, где живёт
+  вся прежняя логика (аллокатор, потоки, IDT, тест обучения, финальный цикл).
+- **Handoff в `efi_main` (WP-17b)** — цикл `GetMemoryMap` → `paging::build_identity_map`
+  → явный `map_mmio_2m(bar0)` для e1000 → `ExitBootServices`; при
+  `EFI_INVALID_PARAMETER` (MapKey сменился) цикл повторяется; при успехе —
+  `paging::load_cr3(pml4_phys)` и переход в `kernel_main()`. Диагностика каждого
+  шага — через `console::uart_write_str`/`uart_write_dec` (Boot Services для
+  вывода уже не нужны).
+- **Свой `#[panic_handler]`** — печать в UART + останов (после отказа от
+  `uefi-services` прежнего не было).
+- **`stdout` = `UartWriter`** (`console.rs`), а не `system_table.stdout()`:
+  все `write_fmt(format_args!(...))` работают без правок сигнатур, но пишут
+  в UART 0x3F8 и не паникуют на ошибке вывода.
 - `global_asm!` — **универсальный переключатель контекста (WP-3, шаг 3)**.
   Заменил старый `switch_context`: два входа — `timer_handler_asm` (вектор 0x20,
   аппаратный тик; после сохранения делает `call on_timer_tick` — `TICKS++` + EOI)
@@ -431,10 +447,59 @@
   `net=[1,1]` в выводе таламической маршрутизации, счётчик пакетов растёт
   при отправке test-кадра через `send_net_test.py`. **Без Triple Fault.**
 
+### `console.rs` — Консоль на прямом UART (WP-17a)
+- **Зачем:** после отказа от `uefi-services` протокол ConOut мёртв (а после
+  `ExitBootServices` — тем более). Единственный канал вывода, не зависящий ни от
+  Boot Services, ни от paging, — последовательный порт 16550.
+- Порт 0x3F8 (THR, запись) + 0x3FD (LSR, чтение); признак готовности передатчика
+  — бит 5 LSR (`THR empty`). Порты — inline-asm `in al, dx` / `out dx, al`
+  (`options(nomem, nostack, preserves_flags)`).
+- API: `uart_write_byte`, `uart_write_str`, `uart_write_dec(u64)` (десятичная
+  диагностика: map key, BAR0, коды ошибок EBS).
+- `pub struct UartWriter` реализует `core::fmt::Write` → подставляется как
+  `stdout` в `kernel_main`; `clear()` на UART печатает пустую строку-разделитель.
+- ⚠️ **Порт настраивает OVMF** (115200 8N1) — своего `init` в модуле нет.
+  После `mov cr3` это единственный доступный вывод.
+
+### `efi.rs` — Минимальные структуры UEFI + handoff-вызовы (WP-17b)
+- Ровно два Boot Services: `GetMemoryMap` (offset 56) и `ExitBootServices`
+  (offset 232) из `EFI_BOOT_SERVICES`; `boot_services(system_table)` читает
+  указатель по смещению 96 `EFI_SYSTEM_TABLE`. Все смещения — x64, ABI EFIAPI =
+  MSVC (`extern "C"` на `x86_64-unknown-uefi`).
+- `MemoryDescriptor` (`repr(C)`, 40 байт): `typ`, `phys_start`, `num_pages`,
+  `attribute` (поля u64).
+- ⚠️ **Буфер карты — `static mut MEMORY_MAP_BUF: [u64; MAP_BUF_BYTES/8]`**
+  (64 КиБ). Тип `[u64; N]` даёт **выравнивание 8 байт — обязательно**:
+  прошивка пишет дескрипторы 8-байтными доступами. `[u8; 64K]` (выравнивание 4)
+  ронял ядро в PANIC на невыровненном доступе — грабли WP-17b.
+- `get_memory_map(bs) -> MemoryMap` — двухфазный вызов (сначала получить размер,
+  затем карту), с запасом на рост таблицы.
+- `exit_boot_services(bs, image_handle, map_key) -> usize` — возвращает
+  `EFI_SUCCESS` / `EFI_INVALID_PARAMETER` (MapKey сменился) / прочее.
+- Проход по карте — с шагом `descriptor_size` (EDK2 может отдавать 48, а не 40).
+
+### `paging.rs` — Identity-map + свой `CR3` (WP-17b, блокер #5 снят)
+- **Identity-map VA == PA** по карте UEFI: PML4 → PDPT (PML4[0], 0..512 ГиБ) →
+  4 × PDT (0..4 ГиБ), страницы **2 MiB** (`PS` бит 7). Таблицы — статические
+  `#[repr(C, align(4096))] PageTable([u64; 512])` (PML4, PDPT, `PDTS[4]`).
+- Флаги: RAM — `PRESENT|WRITABLE|HUGE` (write-back); MMIO (тип 11) —
+  `|PWT|PCD` (uncacheable). `should_map` пропускает только типы 12/13
+  (IOPortSpace/PalCode) — over-map безвреден.
+- `build_identity_map(&MemoryMap) -> u64` — возвращает физ. адрес PML4.
+- `map_mmio_2m(addr)` — явно вмапить 2 MiB-окно MMIO (uncacheable).
+  ⚠️ **Нужно для LAPIC 0xFEE00000 и e1000 BAR0:** OVMF не всегда отдаёт эти
+  окна отдельными дескрипторами карты. Без явного маппинга — #PF сетевого
+  нейрона / LAPIC после `mov cr3` (грабли WP-17b).
+- `load_cr3(pml4_phys)` — `mov cr3, rax` (перезагрузка CR3 заодно сбрасывает TLB).
+- Диапазон 4 ГиБ выбран с запасом: RAM 512 МиБ + MMIO < 4G в QEMU.
+
 ### Чего **нет** в дереве исходников
-- ❌ `src/paging.rs` — **не существует и никогда не существовал** в репозитории
-  (проверено по истории git 2026-10-10). Расхождение с `DEBT_AND_FAILURES.md` п. 5
-  **закрыто**: документ исправлен — Paging будет реализован заново в WP-2.
+- ✅ `src/paging.rs` **появился в WP-17b** (ранее документ фиксировал, что файла
+  нет и не было — это было верно до 2026-11-03). Правило WP-2 «`CR3`/`PG` под
+  запретом» **снято вместе с блокером #5**: активация paging разрешена только
+  через handoff (`GetMemoryMap` → identity-map → `ExitBootServices` → `mov cr3`),
+  а не записью своего `CR3` при живых Boot Services.
+- ❌ `src/gdt.rs`, `src/syscall.rs`, `src/elf.rs` — появятся в WP-18..WP-20.
 
 ---
 

@@ -442,4 +442,45 @@ payload="PMOS-RX-ECHO"`; serial: `cortex=[1,1]` → `[2,2]`, диагности�
   (WP-12), цикл обучения (WP-13), система задач (WP-14), финальная интеграция
   (WP-15). Исключён WP-16 (Ring 3) — ⛔ заблокирован paging.
 
+**WP-17a (2026-11-03) — ✅ отказ от крейтов `uefi`/`uefi-services` (9940e44):**
+точка входа переписана вручную — `#[no_mangle] pub extern "C" fn
+efi_main(image_handle, system_table) -> usize`, который после handoff вызывает
+`kernel_main()`. Добавлен собственный `#[panic_handler]`; консоль вынесена в
+`src/console.rs` — прямой UART 0x3F8 (THR + LSR bit 5), `UartWriter:
+core::fmt::Write` подменяет `system_table.stdout()` без правок вызовов
+`write_fmt`. `Cargo.toml` сократился до `x86_64` + `spin`.
+Таргет **не менялся** (`x86_64-unknown-uefi`, MSVC ABI — `global_asm!`-трамплин
+не тронут); Boot Services на этом шаге ещё живы.
+Прогон QEMU: ядро грузится, весь вывод идёт через UART (OVMF дублирует его в
+COM1, `qemu_wait_serial` видит те же маркеры), полный контур обучения и все
+органы чувств работают как в baseline, **без Triple Fault**.
+
+**WP-17b (2026-11-03) — ✅ handoff на свои таблицы страниц, блокер #5 снят (808fa9c):**
+- `src/efi.rs` (новый) — минимальные структуры UEFI (`EFI_SYSTEM_TABLE` +96 →
+  BootServices, `GetMemoryMap` +56, `ExitBootServices` +232) и `MemoryMap`;
+  буфер карты — `static mut MEMORY_MAP_BUF: [u64; 8192]` (64 КиБ).
+- `src/paging.rs` (новый) — `build_identity_map` (PML4/PDPT/4×PDT, страницы
+  2 MiB, RAM write-back, MMIO uncacheable), `map_mmio_2m`, `load_cr3`.
+- `main.rs::efi_main` — цикл `GetMemoryMap` → identity-map → `map_mmio_2m(bar0)`
+  → `ExitBootServices` (retry на `EFI_INVALID_PARAMETER` = сменился MapKey) →
+  `load_cr3` → `kernel_main`.
+- `sensors::probe_e1000` стал `pub` — BAR0 читается из PCI config до EBS.
+
+Прогон QEMU: serial показывает цепочку
+`GetMemoryMap -> identity-map -> ExitBootServices` (`map key=… desc_size=…
+count=…`), `e1000 BAR0=<addr>`, `ExitBootServices OK, loading own CR3`,
+`on own page tables (VA==PA)` — и дальше обычный контур. Все четыре органа
+чувств работают на своих таблицах: `disk: 118+ sectors read, 0 errors`,
+`thalamic routing: com1=[1,1] kbd=[1,1] disk=[118,118] net=[1,1] cortex=[1,1]`.
+**Без Triple Fault.** Критерий WP-17b подтверждён serial-логом.
+
+Две эмпирические грабли по пути (обе в INVARIANTS.md §5, «Инварианты handoff»):
+1. `[u8; 64K]` под карту памяти дал выравнивание 4 → невыровненный 8-байтный
+   доступ прошивки → PANIC. Лечение: `[u64; N]`.
+2. OVMF не отдал PCI MMIO-окно отдельным дескриптором карты → e1000 BAR0
+   пришлось вмаплить явно из PCI config, иначе #PF сетевого нейрона.
+
+**Этап VI начат:** блокер #5 больше не блокирует Ring 3. Открыты WP-18 (GDT
+user-сегменты + TSS), WP-19 (syscall), WP-20 (ELF + `cortex` в Ring 3).
+
 ---

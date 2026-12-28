@@ -10,19 +10,23 @@
 > цикл «сенсор → Таламус → Кора → задача → обратная связь → укрепление
 > синапсов» работает; Кора вынесена в host-процесс `cortex`, обратный канал
 > (TX e1000) замкнут (WP-12b). WP-0..WP-15 валидированы в QEMU, без Triple Fault.
-> Единственный открытый пакет — **WP-16 (Кора в Ring 3), ⛔ блокер #5 (paging)**;
-> разблокировка расписана в `Orchestrator/RESEARCH_PAGING.md`.
+> **Этап VI «Самостоятельное ядро» начат (2026-11-04):** WP-17a (отказ от
+> крейтов `uefi`, своя консоль на UART) и WP-17b (handoff на свои таблицы
+> страниц) завершены — **блокер #5 (paging) снят**, ядро работает на своём
+> `CR3` при выключенных Boot Services. Открыты WP-18..WP-20 (Ring 3).
 
 ---
 
 ## 🎯 Текущая фаза
 
-**Этап V. «Разум» — завершён (2026-10-24).** Полный когнитивный цикл
-«сенсор → Таламус → Кора → задача → обратная связь → укрепление синапсов»
-работает. Кора — host-процесс `cortex` (WP-12), обратный канал TX e1000 замкнут
-(WP-12b), цикл обучения (WP-13) и система задач (WP-14) валидированы стрессом
-(WP-15). Единственный открытый пакет — **WP-16 «Кора в Ring 3»** (⛔ блокер #5,
-paging) — разблокировка расписана в `RESEARCH_PAGING.md`.
+**Этап VI. «Самостоятельное ядро» — начат (2026-11-04).** Ядро больше не
+UEFI-приложение, живущее на таблицах прошивки: WP-17a снял зависимость от
+крейтов `uefi`/`uefi-services` (свой `efi_main`, свой `panic_handler`, консоль
+напрямую в UART 0x3F8), WP-17b выполнил handoff — `GetMemoryMap` → identity-map
+(2 MiB-страницы, MMIO uncacheable) → `ExitBootServices` → `mov cr3`.
+**Блокер #5 (paging) снят**, прогон QEMU: полный контур и все 4 органа чувств
+работают, без Triple Fault. **WP-18a (своя GDT/TSS) — готово.** Дальше —
+WP-18b (iretq в Ring 3), WP-19 (syscall), WP-20 (ELF + `cortex`): остаток WP-16.
 
 Фундамент (Этапы I–IV) — **стабилен и валидирован**. Всё, что ниже,
 надстраивается сверху, не ломая работающий контур обучения и вытеснение.
@@ -594,6 +598,94 @@ research spike; реализация — моя (высочайший риск �
 
 ---
 
+## 🧱 Этап VI: «Самостоятельное ядро»
+
+> **Цель:** уйти от жизни «на таблицах прошивки» и поднять Ring 3.
+> Рецепт и риски — `Orchestrator/RESEARCH_PAGING.md`. Этап VI = WP-17a/17b
+> (handoff, ✅) + WP-18..WP-20 (кольца: план) и есть реализация WP-16.
+
+### WP-17a «Своё UEFI-приложение без крейтов `uefi`» — ✅ ГОТОВ (9940e44)
+
+**Цель:** убрать зависимость от `uefi`/`uefi-services` — их ConOut/`print!`
+мертвы после `ExitBootServices`, а `print!` ещё и паникует на ошибке вывода.
+
+**Реализация:**
+- `#[no_mangle] extern "C" fn efi_main(image_handle, system_table) -> usize` —
+  рукописная точка входа EFIAPI вместо `#[entry]`; после handoff вызывает
+  `kernel_main()`.
+- Собственный `#[panic_handler]` (печать в UART + останов).
+- `console.rs` — консоль на прямом UART 0x3F8 (THR + LSR bit 5), `UartWriter:
+  core::fmt::Write` подменяет `system_table.stdout()` без правок сигнатур вызова.
+- Таргет **не менялся** — `x86_64-unknown-uefi` (MSVC ABI сохранён,
+  `global_asm!`-трамплин не тронут). Boot Services на этом шаге ещё живы.
+
+**Критерий:** ядро грузится, весь вывод идёт через UART, контур обучения и
+органы чувств идентичны baseline, без Triple Fault.
+
+### WP-17b «Handoff: карта памяти → identity-map → ExitBootServices → свой CR3» — ✅ ГОТОВ (808fa9c)
+
+**Цель:** снять блокер #5 — перейти на собственные таблицы страниц.
+
+**Реализация:**
+- `efi.rs` — минимальные структуры UEFI (смещения полей x64) + `GetMemoryMap`
+  и `ExitBootServices`; буфер карты — `static mut [u64; 8192]` (64 КиБ,
+  **выравнивание 8 байт обязательно**).
+- `paging.rs` — handoff-цикл `GetMemoryMap` → `build_identity_map` → EBS:
+  PML4/PDPT/PDT, страницы 2 MiB (PS), RAM — write-back, MMIO (тип 11) —
+  uncacheable (PWT|PCD); LAPIC `0xFEE00000` и e1000 BAR0 вмапливаются явно
+  через `map_mmio_2m`. `load_cr3(pml4_phys)` — `mov cr3`.
+- `sensors::probe_e1000` стал `pub` — BAR0 читается из PCI config до EBS и
+  вмапливается (OVMF не отдаёт PCI MMIO-окно отдельным дескриптором карты).
+- Retry канонический: EBS вернул `EFI_INVALID_PARAMETER` (MapKey сменился) —
+  повторяем весь цикл GetMemoryMap → EBS.
+
+**Критерий:** ядро на своих таблицах (VA==PA), Boot Services выключены, все
+4 органа чувств и полный контур работают, без Triple Fault. ✅ Подтверждено
+прогоном: `disk: 118+ sectors read, 0 errors`, `thalamic routing: com1=[1,1]
+kbd=[1,1] disk=[118,118] net=[1,1] cortex=[1,1]`.
+
+### WP-18 «GDT с user-сегментами + TSS» — 🟡 18a готов, 18b — план
+
+**Задачи:**
+1. Своя GDT: kernel CS/SS (CPL 0) + **user CS/SS (DPL 3)** + TSS-дескриптор.
+2. TSS с `RSP0` — стек ядра при переходе 3→0 (int/syscall).
+3. Загрузить `GDT` и `TR`.
+
+**18a (готово):** `src/gdt.rs` — своя GDT (kernel+user+TSS), `lgdt` → перезагрузка
+CS дальним возвратом (`retfq`) + SS/DS/ES → `ltr`. Грузится в `kernel_main` до
+`IDT`. Прогон QEMU: ядро на своей GDT, полный контур и 4 органа чувств, без
+Triple Fault.
+**18b (план):** собственно `iretq` в Ring 3 и обратно по прерыванию (TSS.RSP0
+задействуется при 3→0).
+
+**Критерий:** `iretq` в user-сегмент и обратно по прерыванию; сегменты видны
+в дампе; без Triple Fault.
+
+### WP-19 «Syscall-интерфейс» — план
+
+**Задачи:**
+1. Выбор: `syscall/sysret` (MSR `IA32_STAR`/`LSTAR`/`FMASK`) либо int-шлюз
+   `0x80` — для первой версии рекомендуется int-шлюз (меньше MSR-состояния,
+   скорость не критична).
+2. Вход в ядро, диспетчеризация по номеру, возврат.
+3. Экспорт IPC наружу: `send_msg`, `receive_msg`, `yield`.
+
+**Критерий:** user-код делает syscall, читает/пишет синапсы; без Triple Fault.
+
+### WP-20 «ELF-загрузчик + `cortex` в Ring 3» — план
+
+**Задачи:**
+1. Отдельный user-бинарник `cortex` (`no_std`, статический ELF, без `cmd /C`:
+   чистые вычисления/синапсы; host-`cortex` Этапа V остаётся как есть).
+2. Мэпить ELF в user-регион (DPL 3, без доступа к ядру).
+3. Запустить как user-задачу с syscall-врапперами.
+
+**Критерий:** `cortex` исполняется в Ring 3, изолирован страницами (доступ к
+ядерным страницам → page fault ловит `emergency_handler`), общается по IPC.
+Без Triple Fault.
+
+---
+
 ## 🔗 Последовательность
 
 ```
@@ -703,4 +795,10 @@ WP-16:    WP-16 (Кора в Ring 3) — ⛔ ЗАБЛОКИРОВАН (блок�
 | WP-13 | ✅ Готов | **Цикл обучения.** `SignalType::TaskResult = 10` (payload[0]=task_id, payload[1]=success); `SynapseWeight::adjust(delta)` с полом веса 1; шлюз читает signal_type из wire-заголовка (8/10); Таламус доставляет результат в Кору, `cortex_task` корректирует cortex-путь `[11]` (успех +2, провал −1). Прогон QEMU 2026-10-21: baseline `cortex=[1,1]` → успех `[2,3]` → провал `[3,2]`. Обучение 23/23, **без Triple Fault**. |
 | WP-14 | ✅ Готов | **Система задач.** `cortex` (host) получил режим задач: `--task FILE` / `--tasks DIR`. Hand-rolled JSON-парсер (без serde) читает `{"task_id":u32,"command":str,"expect":u32,"weight":u32}`, исполнитель запускает `cmd /C <command>`, успех = код выхода == expect. `build_frame` обобщён на signal+payload; каждый результат шлётся как `TaskResult` (signal=10, payload[0]=task_id, [1]=success). Прогон QEMU 2026-10-21: `cortex --tasks` → task 2 (exit /B 1) провал → `cortex=[2,1]`; task 1 (echo ok) успех → `cortex=[3,3]`. Обучение 23/23, сеть не затронута, **без Triple Fault**. `cargo test` — 9/9. |
 | WP-15 | ✅ Готов | **Финальная интеграция. Этап V завершён.** Стресс-тест (4 задачи, `cortex --tasks`): 3 успеха + 1 провал → baseline `cortex=[1,1]` → `cortex=[5,6]` (расчётная модель: успех +2/[11] +1/[10]; провал −1/[11] +1/[10]). Все органы чувств (COM1/kbd/disk/net) работают штатно, сеть не затронута, обучение 22/22, **без Triple Fault**. Документация (CONTEXT, PLAN, RUNNING, Roadmap, DEBT_AND_FAILURES) актуализирована. |
-| WP-16 | ⛔ Заблокирован | **Кора в Ring 3 (пользовательское пространство).** Research-спайк `RESEARCH_PAGING.md` (2026-10-24) уточнил блокер #5: Triple Fault — не «VA≠PA», а запись своего `CR3` при живых Boot Services. Разблокировка — **не загрузчик с нуля**, а UEFI-handoff в текущем приложении: ExitBootServices + identity-map → paging → GDT/TSS → syscall → ELF. Расписан как WP-17..WP-20. |
+| WP-16 | 🔜 Разблокирован | **Кора в Ring 3 (пользовательское пространство).** Research-спайк `RESEARCH_PAGING.md` (2026-10-24) уточнил блокер #5: Triple Fault — не «VA≠PA», а запись своего `CR3` при живых Boot Services. Разблокировка — **не загрузчик с нуля**, а UEFI-handoff в текущем приложении: ExitBootServices + identity-map → paging → GDT/TSS → syscall → ELF. Расписан как WP-17..WP-20; WP-17a/17b выполнены, остаток — WP-18..WP-20. |
+| WP-17a | ✅ Готов | **Отказ от крейтов `uefi`/`uefi-services`** (9940e44). `#[no_mangle] extern "C" fn efi_main` → `kernel_main()`, свой `#[panic_handler]`, `console.rs` на прямом UART 0x3F8 (`UartWriter: fmt::Write`). Таргет не менялся (`x86_64-unknown-uefi`, MSVC ABI, `global_asm!` не тронут). Boot Services ещё живы. |
+| WP-17b | ✅ Готов | **Handoff на свои таблицы страниц** (808fa9c). `efi.rs` (`GetMemoryMap`/`ExitBootServices`, буфер `[u64; 8192]`) + `paging.rs` (PML4/PDPT/PDT, 2 MiB, MMIO uncacheable, `load_cr3`, `map_mmio_2m`); LAPIC и e1000 BAR0 вмаплены явно, `probe_e1000` → `pub`. Retry по MapKey. **Блокер #5 снят**, прогон QEMU: все 4 органа чувств (`disk: 118+ sectors`, `thalamic routing` полный), без Triple Fault. |
+| WP-18a | ✅ Готов | **Своя GDT + TSS.** `src/gdt.rs`: kernel CS/SS + user CS/SS (DPL 3) + TSS (RSP0); `lgdt` → перезагрузка CS дальним возвратом + SS/DS/ES → `ltr`. Грузится в `kernel_main` до IDT. Прогон QEMU: ядро на своей GDT, полный контур и 4 органа чувств, без Triple Fault. |
+| WP-18b | 🟡 План | **iretq в Ring 3 и обратно** по прерыванию (TSS.RSP0 при 3→0). Критерий: user-код в CPL 3, возврат по прерыванию, без Triple Fault. |
+| WP-19 | 🟡 План | **Syscall-интерфейс.** int-шлюз 0x80 (рекомендован для первой версии) либо `syscall/sysret` + MSR; диспетчеризация по номеру; экспорт `send_msg`/`receive_msg`/`yield`. |
+| WP-20 | 🟡 План | **ELF-загрузчик + `cortex` в Ring 3.** Отдельный user-ELF (`no_std`, без `cmd /C`), мэппинг в user-регион DPL 3, запуск как user-задача. Критерий: изоляция страницами (#PF ловит `emergency_handler`), IPC из Ring 3, без Triple Fault. |
