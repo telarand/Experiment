@@ -142,6 +142,7 @@ fn send_eoi() {
 extern "C" {
     fn timer_handler_asm();
     fn yield_handler_asm();
+    pub(crate) fn syscall_handler_asm();
 }
 
 /// Обработчик-заглушка для всех остальных векторов.
@@ -171,58 +172,139 @@ pub extern "x86-interrupt" fn default_handler(_stack_frame: InterruptStackFrame)
 ///
 /// Если `try_lock` не удался или scheduler не проинициализирован —
 /// бесконечный спин (как `default_handler`).
-#[no_mangle]
-pub extern "x86-interrupt" fn emergency_handler(_stack_frame: InterruptStackFrame) {
-    // Пытаемся захватить планировщик без блокировки.
-    let mut guard = match crate::SCHEDULER.try_lock() {
-        Some(g) => g,
-        None => {
-            // Лок занят — не можем безопасно перезапустить нейрон.
-            loop {
-                core::hint::spin_loop();
-            }
-        }
-    };
+/// Аварийный выход из исключения в нейроне: «рефлекс» Ствола.
+///
+/// До WP-18b этот обработчик был в IDT, но ни разу не срабатывал на реальном
+/// сбое — и не мог работать: он перестраивал кадр нити, а затем `int 0x40`
+/// **сохранял** контекст обработчика поверх свежего кадра, и нить
+/// возобновлялась в вечном `spin_loop` внутри этого обработчика, навсегда
+/// забирая процессор у main. Проверяется сценарием `reflex` стенда.
+///
+/// Теперь: в планировщике ставится `abandon_current`, обработчик уходит в
+/// переключение через `int 0x40`, а трамплин **не** сохраняет точку возврата
+/// сюда: `switch_from` вместо сохранения перестраивает стартовый кадр нити
+/// (уже на её стеке, когда обработчик закончил работу). Контекст нити, в
+/// которой случился сбой, отбрасывается: она начнёт заново с точки входа.
+///
+/// Исключение в main перезапустить нечем — диагностика и остановка.
+pub(crate) extern "C" fn emergency(vector: u8, error_code: u64, cr2: u64, rip: u64) -> ! {
+    crate::console::uart_write_str("Emergency: exception #");
+    crate::console::uart_write_dec(vector as u64);
+    if vector == 14 {
+        crate::console::uart_write_str(" (page fault) cr2=");
+        crate::console::uart_write_hex(cr2);
+        crate::console::uart_write_str(" pte=");
+        crate::console::uart_write_hex(crate::paging::user_pt_entry(cr2));
 
-    let Some(sched) = guard.as_mut() else {
-        // Планировщик ещё не создан.
-        drop(guard);
-        loop {
-            core::hint::spin_loop();
-        }
-    };
-
-    let current = sched.current_thread;
-    if current != crate::scheduler::MAIN_THREAD {
-        if let Some(thread) = sched.threads[current].as_mut() {
-            let neuron_id = thread.id;
-            // Перезапуск нейрона.
-            crate::stem::restart_neuron(thread, sched.global_ticks);
-            // Диагностика — напрямую в UART (после отказа от uefi-services
-            // протокол ConOut прошивки недоступен).
-            crate::console::uart_write_str("Emergency: neuron ");
-            crate::console::uart_write_dec(neuron_id as u64);
-            crate::console::uart_write_str(" restarted due to exception\r\n");
-        }
     }
+    crate::console::uart_write_str(" rip=");
+    crate::console::uart_write_hex(rip);
+    // Биты кода ошибки: 0 — страница отсутствует (иначе — защита), 2 — доступ из Ring 3.
+    crate::console::uart_write_str(" err=");
+    crate::console::uart_write_hex(error_code);
+    // Этап IX: сбой в нейроне — угроза для мозга. Сигнал лимбической системе
+    // (норадреналин): пока действует страх, пороги нейронов вдвое ниже —
+    // Кору будит и слабый сигнал, а обучение идёт вдвое быстрее.
+    crate::limbic::fear(ticks());
+    crate::console::uart_write_str(" \r\nlimbic: fear (noradrenaline) for ");
+    crate::console::uart_write_dec(crate::limbic::FEAR_TICKS);
+    crate::console::uart_write_str(" ticks: thresholds halved\r\n");
 
+    // Держатель любого спин-лока не может быть вытеснут — значит, если лок
+    // занят, его держит сама сбойная нить. Отпускаем: её контекст отброшен.
+    unsafe {
+        crate::SCHEDULER.force_unlock();
+        crate::DISPATCHER.force_unlock();
+    }
+    let mut guard = crate::SCHEDULER.lock();
+    let Some(sched) = guard.as_mut() else {
+        drop(guard);
+        halt()
+    };
+    if sched.current_thread == crate::scheduler::MAIN_THREAD {
+        drop(guard);
+        crate::console::uart_write_str(" in main: halted\r\n");
+        halt()
+    }
+    let current = sched.current_thread;
+    let (id, is_user) = {
+        let thread = sched.threads[current].as_ref().unwrap();
+        (thread.id, thread.is_user)
+    };
+    // Сам кадр здесь НЕ перестраивается: для user-потока обработчик
+    // исполняется на верхушке его стека ядра (TSS.RSP0) — там же, где ляжет
+    // новый кадр. Перестройку делает `switch_from`, когда точка возврата
+    // в обработчик уже никому не нужна.
+    sched.abandon_current = true;
     drop(guard);
 
-    // Переключение контекста — даём другим нейронам шанс.
+    crate::console::uart_write_str(" -> neuron ");
+    crate::console::uart_write_dec(id as u64);
+    if is_user {
+        crate::console::uart_write_str(" (Ring 3) restarted");
+    } else {
+        crate::console::uart_write_str(" restarted");
+    }
+    crate::console::uart_write_str("\r\n");
+
+    // Переключение без сохранения текущего контекста (abandon_current).
     unsafe {
         crate::scheduler::LimbicScheduler::schedule();
     }
+    halt()
+}
 
-    // Сюда управление не вернётся.
+fn halt() -> ! {
     loop {
-        core::hint::spin_loop();
+        unsafe { core::arch::asm!("hlt") }
     }
 }
 
-/// Заполнить ВСЕ 256 векторов IDT present-обработчиками.
-///
-/// Ключевой инвариант WP-3: not-present гейт не должен существовать никогда.
-/// Все векторы получают заглушку, таймер (0x20) — настоящий обработчик.
+fn read_cr2() -> u64 {
+    let value: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn frame_rip(frame: &InterruptStackFrame) -> u64 {
+    frame.instruction_pointer.as_u64()
+}
+
+#[no_mangle]
+pub extern "x86-interrupt" fn page_fault_handler(
+    frame: InterruptStackFrame,
+    _error_code: x86_64::structures::idt::PageFaultErrorCode,
+) {
+    emergency(14, _error_code.bits() as u64, read_cr2(), frame_rip(&frame))
+}
+
+#[no_mangle]
+pub extern "x86-interrupt" fn general_protection_handler(
+    frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    emergency(13, error_code, 0, frame_rip(&frame))
+}
+
+#[no_mangle]
+pub extern "x86-interrupt" fn stack_segment_handler(frame: InterruptStackFrame) {
+    emergency(12, 0, 0, frame_rip(&frame))
+}
+
+#[no_mangle]
+pub extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, error_code: u64) -> ! {
+    emergency(8, error_code, 0, frame_rip(&frame))
+}
+
+#[no_mangle]
+pub extern "x86-interrupt" fn invalid_opcode_handler(frame: InterruptStackFrame) {
+    emergency(6, 0, 0, frame_rip(&frame))
+}
+
+const SYSCALL_VECTOR: u8 = 0x80;
+
 fn fill_all_vectors() {
     // SAFETY: единственный писатель IDT при инициализации; прерывания ещё
     // выключены, `load()` будет вызван позже.
@@ -251,9 +333,7 @@ fn fill_all_vectors() {
         set_exc!(breakpoint);
         set_exc!(overflow);
         set_exc!(bound_range_exceeded);
-        set_exc!(invalid_opcode);
         set_exc!(device_not_available);
-        set_exc!(double_fault);
         set_exc!(invalid_tss);
         set_exc!(segment_not_present);
         set_exc!(stack_segment_fault);
@@ -269,16 +349,17 @@ fn fill_all_vectors() {
         set_exc!(vmm_communication_exception);
         set_exc!(security_exception);
 
-        // WP-11: критические исключения — обработчик с рефлекторной защитой.
-        // Эти векторы заменяют default_handler на emergency_handler.
+        // Исключения — рефлекс Ствола: перезапуск сбойного нейрона (см. `emergency`).
+        IDT.invalid_opcode
+            .set_handler_addr(VirtAddr::new(invalid_opcode_handler as *const () as usize as u64));
         IDT.double_fault
-            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(double_fault_handler as *const () as usize as u64));
         IDT.stack_segment_fault
-            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(stack_segment_handler as *const () as usize as u64));
         IDT.general_protection_fault
-            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(general_protection_handler as *const () as usize as u64));
         IDT.page_fault
-            .set_handler_addr(VirtAddr::new(emergency_handler as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(page_fault_handler as *const () as usize as u64));
 
         // Таймер — ASM-трамплин: сохраняет полный контекст, шлёт EOI,
         // переключает нить через `timer_preempt` и возвращается через `iretq`.
@@ -287,8 +368,13 @@ fn fill_all_vectors() {
 
         // Кооперативная уступка (int 0x40) — тот же механизм переключения,
         // но без EOI (программное прерывание не нужно подтверждать).
+        // Кооперативная уступка и syscall доступны из Ring 3: DPL=3.
         IDT.slice_mut(YIELD_VECTOR..=YIELD_VECTOR)[0]
-            .set_handler_addr(VirtAddr::new(yield_handler_asm as *const () as usize as u64));
+            .set_handler_addr(VirtAddr::new(yield_handler_asm as *const () as usize as u64))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        IDT.slice_mut(SYSCALL_VECTOR..=SYSCALL_VECTOR)[0]
+            .set_handler_addr(VirtAddr::new(syscall_handler_asm as *const () as usize as u64))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
     }
 }
 
@@ -322,6 +408,11 @@ impl InterruptManager {
         }
     }
 
+    /// Перечитать CS/SS (после загрузки своей GDT) для кадров iretq нитей.
+    pub fn refresh_selectors() {
+        KERNEL_CS.store(unsafe { read_cs() }, Ordering::Relaxed);
+        KERNEL_SS.store(unsafe { read_ss() }, Ordering::Relaxed);
+    }
     pub fn enable() {
         unsafe { core::arch::asm!("sti"); }
     }

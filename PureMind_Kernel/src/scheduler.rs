@@ -48,11 +48,31 @@ pub struct Thread {
     pub id: NeuronId,
     pub context: ThreadContext,
     pub state: ThreadState,
-    pub priority: u32,      // Текущий «вес» нейрона
-    pub base_priority: u32, // Базовый вес (инстинкт)
-    pub stack: &'static mut [u8], // Выделенная область памяти под стек
+    pub base_priority: u32, // Базовый «инстинкт» нейрона: задаёт его тонический уровень возбуждения (×40)
+    /// Мембранный потенциал: сумма синаптических возбуждений минус утечка.
+    /// Нейрон срабатывает (просыпается и исполняет один «всплеск»), когда
+    /// потенциал достигает `threshold`; из готовых нейронов первым получает
+    /// процессор самый возбуждённый (Этап IX, WP-30).
+    pub potential: u32,
+    /// Порог срабатывания. Ствол и Таламус — рефлекторные реле (1), Кора —
+    /// 800: её будит лишь сильная (врождённая или выученная) связь либо
+    /// сумма нескольких слабых.
+    pub threshold: u32,
+    /// Сколько раз нейрон сработал от возбуждения (спайков).
+    pub fired: u64,
+    /// Последняя запись «подпорогового» сигнала — чтобы не заливать консоль.
+    last_subthreshold_log: u64,
+    /// Сток контекста нити: для нейронов ядра — их рабочий стек, для
+    /// user-потоков — **стек ядра** этого потока (см. `is_user`).
+    pub stack: &'static mut [u8],
     pub last_pulse: u64,    // Последний зарегистрированный импульс жизни
     pub entry_point: usize,  // Точка входа для рестарта
+    /// Ring 3: кадр iretq уходит в user-сегменты, а `stack` — стек ядра.
+    pub is_user: bool,
+    /// Пользовательский стек (RSP в кадре iretq user-потока).
+    pub user_rsp: usize,
+    /// Энергия user-потока — ресурс «лимбической» оценки запросов (см. syscall).
+    pub energy: u32,
 }
 
 impl Thread {
@@ -63,13 +83,102 @@ impl Thread {
             id,
             context: ThreadContext { rsp: context_rsp },
             state: ThreadState::Ready,
-            priority: base_priority,
             base_priority,
             stack,
             last_pulse: 0,
             entry_point,
+            is_user: false,
+            user_rsp: 0,
+            energy: 0,
+            potential: Self::tonic_of(base_priority),
+            threshold: Self::threshold_of(id),
+            fired: 0,
+            last_subthreshold_log: 0,
         }
     }
+
+    /// Тонический (фоновый) уровень возбуждения нейрона — наследие прежних
+    /// приоритетов: ствол всегда «громче» сенсоров, сенсоры — коры.
+    pub const fn tonic_of(base_priority: u32) -> u32 {
+        base_priority * TONIC_UNIT
+    }
+
+    /// Порог срабатывания нейрона по его роли в контуре.
+    pub const fn threshold_of(id: NeuronId) -> u32 {
+        match id {
+            2 => CORTEX_THRESHOLD,                      // Кора ядра
+            7..=15 => CORTEX_THRESHOLD,                 // Кора Ring 3
+            _ => 1,                                    // Ствол, Таламус, органы чувств
+        }
+    }
+
+    /// User-поток (Ring 3). `kernel_stack` — стек, на котором процессор
+    /// работает в Ring 0 (TSS.RSP0) и на котором хранится его контекст;
+    /// `entry_point` и `user_rsp` — код и стек в регионе пользователя.
+    pub fn new_user(
+        id: NeuronId,
+        kernel_stack: &'static mut [u8],
+        base_priority: u32,
+        entry_point: usize,
+        user_rsp: usize,
+    ) -> Self {
+        let context_rsp = build_user_start_frame(kernel_stack, entry_point, user_rsp);
+        Self {
+            id,
+            context: ThreadContext { rsp: context_rsp },
+            state: ThreadState::Ready,
+            base_priority,
+            stack: kernel_stack,
+            last_pulse: 0,
+            entry_point,
+            is_user: true,
+            user_rsp,
+            energy: Self::MAX_ENERGY,
+            potential: Self::tonic_of(base_priority),
+            threshold: Self::threshold_of(id),
+            fired: 0,
+            last_subthreshold_log: 0,
+        }
+    }
+
+    pub const MAX_ENERGY: u32 = 100;
+}
+
+impl Thread {
+    /// Перестроить стартовый кадр нити (она в этот момент не выполняется).
+    pub(crate) fn rebuild_start_frame(&mut self) {
+        if self.is_user {
+            self.context.rsp = build_user_start_frame(self.stack, self.entry_point, self.user_rsp);
+        } else {
+            self.context.rsp = build_start_frame(self.stack, self.entry_point);
+        }
+    }
+}
+
+/// Стартовый кадр user-потока на стеке ядра.
+///
+/// То же расположение, что у [`build_start_frame`], но кадр iretq ведёт
+/// в Ring 3: CS/SS — user-селекторы (RPL 3), RSP — пользовательский стек.
+/// Возврат по `ret` из точки входа user-кода не предусмотрен: программа
+/// завершает работу только через syscall `SLEEP`.
+pub(crate) fn build_user_start_frame(kernel_stack: &mut [u8], entry_point: usize, user_rsp: usize) -> usize {
+    use core::sync::atomic::Ordering;
+    let mut sp = (kernel_stack.as_ptr() as usize + kernel_stack.len()) & !0xF;
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, crate::gdt::USER_SS.load(Ordering::Relaxed) as usize) };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, user_rsp) };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, 0x202) };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, crate::gdt::USER_CS.load(Ordering::Relaxed) as usize) };
+    sp -= 8;
+    unsafe { ptr::write(sp as *mut usize, entry_point) };
+    for _ in 0..15 {
+        sp -= 8;
+        unsafe { ptr::write(sp as *mut usize, 0) };
+    }
+    sp
 }
 
 /// Построить стартовый кадр нити на её стеке.
@@ -141,11 +250,29 @@ pub(crate) fn build_start_frame(stack: &mut [u8], entry_point: usize) -> usize {
     sp
 }
 
-/// Основной планировщик «Лимбик»
+/// Единица тонического возбуждения на пункт прежнего базового приоритета.
+pub const TONIC_UNIT: u32 = 40;
+/// Потолок потенциала (4 × максимальная эффективность синапса).
+pub const POTENTIAL_MAX: u32 = 4000;
+/// Утечка: на сколько ослабевает потенциал за тик таймера. Окно временной
+/// суммации для наивного синапса (400) — около 400 тиков.
+pub const LEAK: u32 = 1;
+/// Порог Коры: максимальная эффективность синапса 1000, наивный — 400.
+pub const CORTEX_THRESHOLD: u32 = 800;
+/// Не чаще чем раз в столько тиков писать о подпороговом импульсе.
+const SUBTHRESHOLD_LOG_EVERY: u64 = 1024;
+
+/// Основной планировщик — не очередь с приоритетами, а популяция нейронов
+/// «интегрируй-и-срабатывай» (Этап IX, WP-30): каждый нейрон суммирует
+/// возбуждение пришедших импульсов, теряет его утечкой и срабатывает при
+/// достижении порога. Такт процессора получает самый возбуждённый из готовых.
 pub struct LimbicScheduler {
     pub threads: [Option<Thread>; MAX_NEURONS],
     pub current_thread: usize,
     pub global_ticks: u64,
+    /// Контекст текущей нити сохранять не нужно (см. `interrupts::emergency`):
+    /// его кадр уже перестроен, а точка, где произошло исключение, мертва.
+    pub abandon_current: bool,
 }
 
 /// Слот-маркер «главной нити»: main() — тоже контекст исполнения, но он не
@@ -170,6 +297,7 @@ impl LimbicScheduler {
             // нулевым — возврат в главную нить улетит на RSP=0 (Triple Fault).
             current_thread: MAIN_THREAD,
             global_ticks: 0,
+            abandon_current: false,
         }
     }
 
@@ -182,45 +310,128 @@ impl LimbicScheduler {
         Ok(())
     }
 
+    /// Разбудить нейрон: «для тебя есть сигнал».
+    ///
+    /// Спящий или завершившийся нейрон перезапускается с точки входа
+    /// (его сохранённый кадр — точка сна, из которой нельзя продолжать).
+    /// Нейрон, который уже готов или исполняется, **не** перезапускается:
+    /// он найдёт новое сообщение в своём ящике в цикле приёма. Иначе любой
+    /// ответ на запрос перезапускал бы нейрон посреди его работы.
     pub fn wake_up(&mut self, id: NeuronId) {
-        // Граница: нейронов с id >= MAX_NEURONS не существует. Раньше индекс
-        // шёл без проверки — любой ошибочный NeuronId ронял ядро в panic, а
-        // ядро не должно паниковать (дисциплина Redox). Источник новых
-        // вызовов — будущие органы чувств, поэтому проверка на границе системы.
         if id as usize >= MAX_NEURONS {
             return;
         }
         if let Some(thread) = self.threads[id as usize].as_mut() {
-            thread.state = ThreadState::Ready;
-
-            // Нить могла завершиться через `thread_exit` — тогда её сохранённый
-            // контекст указывает на спин-лук за `int 0x40`, и возобновление
-            // оттуда уйдёт в вечный цикл. Перестраиваем стартовый кадр: нить
-            // начнёт заново с точки входа. Безопасно: целевая нить не
-            // выполняется (мы под локом SCHEDULER, а спящую нить никто не
-            // крутит — `timer_preempt` не вытесняет Sleeping).
-            thread.context.rsp = build_start_frame(thread.stack, thread.entry_point);
+            match thread.state {
+                ThreadState::Ready | ThreadState::Running => {}
+                ThreadState::Sleeping | ThreadState::Terminated => {
+                    thread.state = ThreadState::Ready;
+                    thread.rebuild_start_frame();
+                    // Спайк израсходован на пробуждение: нейрон несёт в
+                    // планировщик не больше одного сильного импульса, а не
+                    // сумму всего, что накопилось за время отдыха.
+                    thread.potential = thread.potential.min(crate::ipc::W_MAX);
+                }
+            }
         }
     }
 
+    /// Нейрон отработал всплеск и уснул: спайк израсходован, мембрана
+    /// возвращается к покою (потенциал 0). Подпороговые импульсы при этом
+    /// суммировались *до* спайка — после него мозг начинает накапливать заново.
     pub fn sleep(&mut self, id: NeuronId) {
         if id as usize >= MAX_NEURONS {
             return;
         }
         if let Some(thread) = self.threads[id as usize].as_mut() {
             thread.state = ThreadState::Sleeping;
+            thread.potential = 0;
         }
     }
 
+    /// Синапс доставил нейрону возбуждение `w`. Спящий нейрон срабатывает
+    /// (спайк: просыпается и исполняет всплеск с точки входа), только если
+    /// потенциал достиг порога; иначе импульс остаётся подпороговым —
+    /// сообщение лежит в ящике до следующего срабатывания, а его
+    /// возбуждение суммируется со следующими.
+    pub fn excite(&mut self, id: NeuronId, w: u32, via: crate::ipc::Path) {
+        let now = self.global_ticks;
+        let Some(thread) = self.threads.get_mut(id as usize).and_then(|t| t.as_mut()) else {
+            return;
+        };
+        let was_resting = matches!(thread.state, ThreadState::Sleeping | ThreadState::Terminated);
+        thread.potential = thread.potential.saturating_add(w).min(POTENTIAL_MAX);
+        if !was_resting || via == crate::ipc::Path::ThalamusToCortex {
+            return; // фоновый гейт бодрствования не логируем: он идёт каждый пульс
+        }
+        let theta = crate::limbic::threshold_now(thread.threshold, now);
+        let potential = thread.potential;
+        if potential >= theta {
+            thread.fired += 1;
+            let fired = thread.fired;
+            drop(thread);
+            self.wake_up(id);
+            crate::neurolog::emit(|l| {
+                l.push("neuron ").num(id as u64).push(": fired #").num(fired);
+                l.push(" (p=").num(potential as u64).push(" >= ").num(theta as u64);
+                l.push(", via ").push(via.name()).push(")");
+            });
+        } else if now.saturating_sub(thread.last_subthreshold_log) >= SUBTHRESHOLD_LOG_EVERY {
+            thread.last_subthreshold_log = now;
+            drop(thread);
+            crate::neurolog::emit(|l| {
+                l.push("neuron ").num(id as u64).push(": subthreshold (p=");
+                l.num(potential as u64).push(" < ").num(theta as u64);
+                l.push(", via ").push(via.name()).push(")");
+            });
+        }
+    }
+
+    /// Один тик таймера — «натуральный» ритм мозга: потенциалы текут по
+    /// законам нейрона, синапсы стареют и учатся, модуляторы затухают.
+    pub fn neural_tick(&mut self) {
+        let now = self.global_ticks;
+        for slot in self.threads.iter_mut() {
+            if let Some(t) = slot.as_mut() {
+                let tonic = Thread::tonic_of(t.base_priority);
+                match t.state {
+                    // Спящий нейрон теряет возбуждение: подпороговый импульс
+                    // «забывается» примерно за 400 тиков.
+                    ThreadState::Sleeping | ThreadState::Terminated => {
+                        t.potential = t.potential.saturating_sub(LEAK);
+                    }
+                    // Готовый нейрон не может заморить себя: его возбуждение
+                    // держится не ниже тонуса и подрастает — он дождётся такта.
+                    ThreadState::Ready => {
+                        t.potential = t.potential.saturating_sub(LEAK).max(tonic).saturating_add(1).min(POTENTIAL_MAX);
+                    }
+                    // Работающий — стремится к своему тонусу.
+                    ThreadState::Running => {
+                        if t.potential > tonic {
+                            t.potential = t.potential.saturating_sub(LEAK);
+                        } else if t.potential < tonic {
+                            t.potential += 1;
+                        }
+                    }
+                }
+                if t.is_user && t.energy < Thread::MAX_ENERGY {
+                    t.energy += 1;
+                }
+            }
+        }
+        crate::ipc::synapse_tick(now);
+    }
+
     pub fn pick_next_thread(&mut self) -> Option<usize> {
+        // Самый возбуждённый из готовых нейронов; при равенстве — младший id.
         let mut best_thread = None;
-        let mut max_priority = 0;
+        let mut max_potential = 0;
 
         for (id, thread_opt) in self.threads.iter().enumerate() {
             if let Some(thread) = thread_opt {
                 if thread.state == ThreadState::Ready || thread.state == ThreadState::Running {
-                    if thread.priority > max_priority {
-                        max_priority = thread.priority;
+                    if thread.potential > max_potential {
+                        max_potential = thread.potential;
                         best_thread = Some(id);
                     }
                 }
@@ -250,7 +461,7 @@ impl LimbicScheduler {
 /// `int 0x40`) при выключенных прерываниях.
 ///
 /// Сохраняет точку возобновления текущей нити (указатель блока регистров на
-/// её стеке), выбирает следующую нить по приоритету и возвращает указатель
+/// её стеке), выбирает следующую нить — самую возбуждённую — и возвращает указатель
 /// на её блок регистров. Трамплин делает `mov rsp, rax` и восстанавливает
 /// нить.
 ///
@@ -263,6 +474,8 @@ impl LimbicScheduler {
 ///
 /// Вызывается только из трамплина; прерывания в этот момент выключены.
 pub extern "C" fn timer_preempt(old_ptr: *mut usize) -> *mut usize {
+    // Таймер защищён от вытеснения только лок SCHEDULER через `try_lock`:
+    // занят — остаёмся на месте, попытка повторится на следующем тике.
     let mut guard = match crate::SCHEDULER.try_lock() {
         Some(g) => g,
         None => return old_ptr,
@@ -271,44 +484,64 @@ pub extern "C" fn timer_preempt(old_ptr: *mut usize) -> *mut usize {
         Some(s) => s,
         None => return old_ptr,
     };
-
     sched.global_ticks += 1;
+    // Ритм мозга: потенциалы, синапсы, модуляторы — по одному шагу за тик.
+    sched.neural_tick();
+    let next = switch_from(sched, old_ptr as usize);
+    drop(guard);
+    next as *mut usize
+}
 
-    // Точка возобновления текущей нити — блок сохранённых регистров на её
-    // стеке. Для main это MAIN_CTX, для нейрона — его собственный контекст.
-    if sched.current_thread == MAIN_THREAD {
+/// Общая часть переключения: сохранить текущую нить (если её не бросили),
+/// выбрать следующую и подготовить её стек ядра. Вызывается только под
+/// локом `SCHEDULER` при выключенных прерываниях — и тиком таймера, и
+/// syscall-шлюзом (`syscall::dispatch`).
+///
+/// Возвращает указатель блока регистров нити, в которую уходим.
+pub(crate) fn switch_from(sched: &mut LimbicScheduler, old_ptr: usize) -> usize {
+
+    if sched.abandon_current {
+        // Аварийный выход (interrupts::emergency): контекст текущей нити
+        // отбрасывается, она перезапускается с точки входа. Кадр пишется
+        // на её стек здесь — обработчик исключения к этому моменту свой
+        // стек уже не использует (для user-потока это верхушка того же стека).
+        sched.abandon_current = false;
+        if sched.current_thread != MAIN_THREAD {
+            if let Some(current) = sched.threads[sched.current_thread].as_mut() {
+                let ticks = sched.global_ticks;
+                crate::stem::restart_neuron(current, ticks);
+            }
+        }
+    } else if sched.current_thread == MAIN_THREAD {
         // SAFETY: единственный писатель — трамплин под локом SCHEDULER.
-        unsafe { MAIN_CTX.rsp = old_ptr as usize };
+        unsafe { MAIN_CTX.rsp = old_ptr }
     } else if let Some(current) = sched.threads[sched.current_thread].as_mut() {
-        current.context.rsp = old_ptr as usize;
+        current.context.rsp = old_ptr;
 
         // Нить, вытесненную посреди выполнения, возвращаем в очередь. Sleeping
-        // не трогаем: нить сама ушла в сон (thread_exit / sleep). Безусловный
-        // `Ready` здесь означал, что завершившаяся нить с наивысшим приоритетом
-        // выбиралась обратно и iretq возвращал её в вечный спин-лук после
-        // `int 0x40` — main при этом голодал (диагностировано в QEMU).
+        // не трогаем: нить сама ушла в сон (thread_exit / sleep / syscall).
         if current.state == ThreadState::Running {
             current.state = ThreadState::Ready;
         }
         current.last_pulse = sched.global_ticks;
-        if current.priority > current.base_priority {
-            current.priority -= 1;
-        }
     }
 
-    // Следующая нить по приоритету. Если готовых нейронов нет — возвращаемся
-    // в главную нить (MAIN_CTX); если мы и так в main — остаёмся на месте.
     let next_ptr: usize = match sched.pick_next_thread() {
         Some(next_id) => {
             sched.current_thread = next_id;
             if let Some(next_thread) = sched.threads[next_id].as_mut() {
                 next_thread.state = ThreadState::Running;
+                // Прерывание из Ring 3 придёт на TSS.RSP0 — это стек ядра
+                // именно этого потока.
+                if next_thread.is_user {
+                    crate::gdt::set_rsp0(crate::gdt::kernel_stack_top(next_thread.stack));
+                }
             }
             sched.threads[next_id].as_ref().unwrap().context.rsp
         }
         None => {
             if sched.current_thread == MAIN_THREAD {
-                old_ptr as usize
+                old_ptr
             } else {
                 sched.current_thread = MAIN_THREAD;
                 // SAFETY: MAIN_CTX.rsp заполнен при первом уходе из main.
@@ -316,7 +549,5 @@ pub extern "C" fn timer_preempt(old_ptr: *mut usize) -> *mut usize {
             }
         }
     };
-
-    drop(guard);
-    next_ptr as *mut usize
+    next_ptr
 }

@@ -1,0 +1,10 @@
+# Рабочая конфигурация: ядро собирается как PE для UEFI (цель x86_64-unknown-uefi).
+# Переключение режима: tools/use_build_mode.sh pe|elf.
+[unstable]
+build-std = ["core", "compiler_builtins"]
+
+[target.x86_64-unknown-uefi]
+linker = "rust-lld"
+
+[build]
+target = "x86_64-unknown-uefi"

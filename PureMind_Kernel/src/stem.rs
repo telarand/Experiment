@@ -59,7 +59,7 @@ pub fn pulse(
 /// Импульс жизни — это heartbeat Ствола: он не содержит данных
 /// (`payload = [0; 32]`), а лишь подтверждает, что надзиратель жив и
 /// система работает.
-/// Приоритет сообщения равен текущему приоритету нейрона-получателя.
+/// Поле `priority` сообщения — потенциал нейрона-получателя (диагностика).
 ///
 /// Возвращает число отправленных импульсов. Ошибки переполнения почтового
 /// ящика подавляются (как `let _ =` в main.rs) — импульс жизни не должен
@@ -80,7 +80,7 @@ pub fn send_life_pulse(
                     STEM_NEURON_ID,
                     thread.id,
                     SignalType::LifePulse,
-                    thread.priority,
+                    thread.potential,
                     [0; 32],
                 );
                 let _ = dispatcher.send(msg);
@@ -164,7 +164,7 @@ pub fn restart_neuron(thread: &mut Thread, ticks: u64) {
 
     thread.state = ThreadState::Ready;
     thread.last_pulse = ticks;
-    thread.priority = thread.base_priority;
+    thread.potential = 0; // отдых: мембрана в покое, нейрон сработает от нового импульса
 }
 
 /// Рефлекторная защита Ствола — демпфер критических ошибок (task 5 WP-1).

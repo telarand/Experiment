@@ -1,0 +1,59 @@
+$ tools/test.sh   (ядро: ELF, x86_64-unknown-none → tools/elf2efi.py → PE для OVMF)
+=== сценарий: smoke
+[smoke] ядро: /home/z/projects/draft-cf8b5a9c-40c1-494e-aaca-4b1d19cbb8a1/Experiment/PureMind_Kernel/build/puremind_kernel.efi
+        QEMU-каталог: /tmp/pmos-eduabxfj
+  PASS  UEFI handoff: свои таблицы страниц
+  PASS  прерывания и таймер включены
+  PASS  обучение фазы 1: веса выросли
+  PASS  фаза 2 (чистое вытеснение) завершена
+  PASS  диск читается без ошибок
+  PASS  COM1: принято 5 байт
+  PASS  COM1: сенсорный путь укрепился (com1=[6,26]: 1 + 5 байт, две программы дают +2 за успех каждая)
+  PASS  нет паники
+  PASS  нет перезагрузок ядра
+  PASS  нет исключений в нейронах
+
+Итог: 10 прошло, 0 провалено; лог: /tmp/pmos-eduabxfj/serial.log
+=== сценарий: ring3
+[ring3] ядро: /home/z/projects/draft-cf8b5a9c-40c1-494e-aaca-4b1d19cbb8a1/Experiment/PureMind_Kernel/build/puremind_kernel.efi
+        QEMU-каталог: /tmp/pmos-qyoh6qro
+  PASS  программы Ring 3 стартовали (нейроны 7 и 8, кадры из распределителя)
+  PASS  вторая программа Ring 3 стартовала в своём окне
+  PASS  обе программы исполняются в Ring 3 (CPL=3), каждая знает свой номер
+  PASS  программа 8 тоже печатает CPL=3
+  PASS  запрос Ring 3 исполнен Стволом: сектор 0, сигнатура MBR
+  PASS  пути Коры Ring 3 обучаются (запрос и ответ укрепились)
+  PASS  Ring 3: чтение адреса ядра дало #PF (err=5: страница есть, доступ из Ring 3 запрещён)
+  PASS  рефлекс: нейрон 7 (Ring 3) перезапущен, а не система
+  PASS  после сбоя Кора Ring 3 снова работает: сектор прочитан
+  PASS  изоляция не нарушена (чтение ядра не вернуло данные)
+  PASS  энергия: часть серии отклонена, часть исполнена
+  PASS  энергия восстановилась: следующий запрос исполнен
+  PASS  NX: переход на код стека дал #PF с битом выборки (err=15)
+  PASS  после NX-сбоя Кора Ring 3 снова работает
+  PASS  NX соблюдён (код стека не исполнялся)
+  PASS  нет перезагрузок ядра
+  PASS  нет паники
+
+Итог: 17 прошло, 0 провалено; лог: /tmp/pmos-qyoh6qro/serial.log
+=== сценарий: memory
+[memory] ядро: /home/z/projects/draft-cf8b5a9c-40c1-494e-aaca-4b1d19cbb8a1/Experiment/PureMind_Kernel/build/puremind_kernel.efi
+        QEMU-каталог: /tmp/pmos-jx9sznl8
+  PASS  прогон 1: диск памяти пуст — свежий мозг
+  PASS  прогон 1: «сон» — веса сохранены на диск памяти
+  PASS  образ диска памяти содержит заголовок PMOSBRAIN
+  PASS  на диске вес com1→таламус = 7 (HELLO + команда сна)
+  PASS  прогон 2: состояние восстановлено при загрузке
+  PASS  прогон 2: com1=7 восстановлен
+  PASS  прогон 2: до нового ввода com1=[7,>=25] (а не [1,1])
+
+Итог: 7 прошло, 0 провалено; лог: /tmp/pmos-jx9sznl8
+=== сценарий: learning
+[learning] ядро: /home/z/projects/draft-cf8b5a9c-40c1-494e-aaca-4b1d19cbb8a1/Experiment/PureMind_Kernel/build/puremind_kernel.efi
+        QEMU-каталог: /tmp/pmos-layg9_w7
+  PASS  успех по COM1: com1=[4,16] (бонус за успех: две программы)
+  PASS  конкуренция: пути клавиатуры ослаблены до пола, но не оборваны (kbd=[1,1])
+  PASS  сон: затухает ровно 1 неиспользуемый путь (ствол→таламус)
+  PASS  сон: активные пути не затухают — com1=[5,>=16] (байт S прошёл по пути, путь не затух)
+
+Итог: 4 прошло, 0 провалено; лог: /tmp/pmos-layg9_w7/serial.log

@@ -316,25 +316,11 @@ pub extern "C" fn sensor_task() {
         // Таламус не успевает разбирать почту, терять ядро из-за
         // этого нельзя — следующий байт будет отправлен в освободившийся
         // ящик. Лок держится минимально — только на саму отправку.
-        if crate::DISPATCHER
-            .lock()
-            .as_mut()
-            .map(|d| d.send(msg))
-            .is_some_and(|r| r.is_ok())
-        {
+        // Импульс идёт по синапсу «COM1 → Таламус»: проход отмечается, а
+        // Таламус получает возбуждение (он — реле, порог 1, срабатывает
+        // всегда) и сам просыпается (Этап IX).
+        if crate::ipc::transmit(crate::ipc::Path::Com1ToThalamus, msg) {
             forwarded += 1;
-        }
-    }
-
-    // Сигнал должен сам распространяться по контуру: сенсор будит Таламус,
-    // тот фильтрует ввод и перенаправляет в Кору (WP-5). Во время фаз
-    // обучения Таламус перезапускал watchdog Ствола, но в финальном цикле
-    // `stem::pulse` не вызывается — без этой уступки Data-сообщения
-    // навечно легли бы в ящик 1. Лок SCHEDULER — отдельный блок, не
-    // вложенный в DISPATCHER (ordering см. CONTEXT §5).
-    if forwarded > 0 {
-        if let Some(s) = crate::SCHEDULER.lock().as_mut() {
-            s.wake_up(THALAMUS_NEURON_ID);
         }
     }
 
@@ -525,22 +511,8 @@ pub extern "C" fn kbd_task() {
 
         // Переполнение ящика Таламуса подавляем (как у COM1-сенсора):
         // ядро не должно падать из-за потока ввода.
-        if crate::DISPATCHER
-            .lock()
-            .as_mut()
-            .map(|d| d.send(msg))
-            .is_some_and(|r| r.is_ok())
-        {
+        if crate::ipc::transmit(crate::ipc::Path::KbdToThalamus, msg) {
             forwarded += 1;
-        }
-    }
-
-    // Сигнал сам распространяется по контуру: клавиатура будит Таламуса,
-    // тот фильтрует ввод и перенаправляет в Кору (WP-5). Лок SCHEDULER —
-    // отдельным блоком, не вложенным в DISPATCHER.
-    if forwarded > 0 {
-        if let Some(s) = crate::SCHEDULER.lock().as_mut() {
-            s.wake_up(THALAMUS_NEURON_ID);
         }
     }
 
@@ -650,6 +622,8 @@ const ATA_DC_NIEN: u8 = 0b0000_0010;
 
 /// Команда READ SECTORS (LBA28) — чтение секторов через PIO.
 const ATA_CMD_READ_SECTORS: u8 = 0x20;
+const ATA_CMD_WRITE_SECTORS: u8 = 0x30;
+const ATA_CMD_FLUSH_CACHE: u8 = 0xE7;
 
 /// Маска режима LBA для регистра Device Head: `0xE0 | (dev << 4)` —
 /// бит 6 (LBA mode) выставлен, бит 4 выбирает устройство.
@@ -717,6 +691,101 @@ static DISK_INIT: core::sync::atomic::AtomicBool =
 /// него молчаливо игнорируется контроллером, DRQ не наступает никогда —
 /// поэтому выход из ожидания именно по таймауту).
 fn read_sector0(dev: u8, buf: &mut [u8; 512]) -> bool {
+    read_sector(dev, 0, buf)
+}
+
+unsafe fn write_port_u16(port: u16, value: u16) {
+    unsafe {
+        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Запись одного сектора `lba` (LBA28) на устройство `dev` через ATA PIO.
+/// Зеркально `read_sector`: тот же task file с командой WRITE SECTORS,
+/// затем 256 слов в Data-регистр, ожидание завершения и FLUSH CACHE —
+/// без него QEMU может не перенести данные в файл образа до «выключения».
+pub fn write_sector(dev: u8, lba: u32, buf: &[u8; 512]) -> bool {
+    if lba >= 1 << 28 {
+        return false;
+    }
+    unsafe { write_port_u8(ATA_DEVICE_HEAD, ATA_LBA_MODE | (dev << 4)) };
+    for _ in 0..4 {
+        let _ = unsafe { read_port_u8(ATA_ALT_STATUS) };
+    }
+    unsafe {
+        write_port_u8(ATA_SECTOR_COUNT, 1);
+        write_port_u8(ATA_LBA_LOW, lba as u8);
+        write_port_u8(ATA_LBA_MID, (lba >> 8) as u8);
+        write_port_u8(ATA_LBA_HIGH, (lba >> 16) as u8);
+        write_port_u8(ATA_COMMAND, ATA_CMD_WRITE_SECTORS);
+    }
+    if !wait_drq() {
+        return false;
+    }
+    for chunk in buf.chunks(2) {
+        let word = chunk[0] as u16 | ((chunk[1] as u16) << 8);
+        unsafe { write_port_u16(ATA_DATA, word) };
+    }
+    if !wait_not_busy() {
+        return false;
+    }
+    unsafe { write_port_u8(ATA_COMMAND, ATA_CMD_FLUSH_CACHE) };
+    wait_not_busy()
+}
+
+/// Ожидание DRQ (устройство готово принимать/отдавать данные).
+fn wait_drq() -> bool {
+    for _ in 0..ATA_WAIT_TIMEOUT {
+        let st = unsafe { read_port_u8(ATA_ALT_STATUS) };
+        if st & ATA_STAT_BSY == 0 {
+            if st & (ATA_STAT_ERR | ATA_STAT_DF) != 0 {
+                return false;
+            }
+            if st & ATA_STAT_DRQ != 0 {
+                return true;
+            }
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Ожидание снятия BSY (команда завершена).
+fn wait_not_busy() -> bool {
+    for _ in 0..ATA_WAIT_TIMEOUT {
+        let st = unsafe { read_port_u8(ATA_ALT_STATUS) };
+        if st & ATA_STAT_BSY == 0 {
+            return st & (ATA_STAT_ERR | ATA_STAT_DF) == 0;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Устройство, с которого ядро загрузилось (определено нейроном диска).
+pub fn boot_disk_dev() -> u8 {
+    DISK_DEV.load(Ordering::Relaxed)
+}
+
+/// Устройство загрузочного диска; при первом вызоне настраивает контроллер
+/// и детектирует устройство с загрузочным MBR. Раньше это делал только
+/// первый такт `disk_task`; теперь магазин программ (`programs.rs`)
+/// читается раньше пробуждения дискового нейрона — и вызывает это сам.
+pub fn boot_disk() -> u8 {
+    if !DISK_INIT.swap(true, Ordering::Relaxed) {
+        unsafe { write_port_u8(ATA_DEVICE_CONTROL, ATA_DC_NIEN) };
+        DISK_DEV.store(probe_disk_dev(), Ordering::Relaxed);
+    }
+    DISK_DEV.load(Ordering::Relaxed)
+}
+
+/// Чтение одного сектора `lba` (LBA28) с устройства `dev` через ATA PIO.
+/// Тот же протокол, что `read_sector0`; используется и органом чувств,
+/// и Стволом при исполнении запросов из Ring 3 (`syscall::execute`).
+pub fn read_sector(dev: u8, lba: u32, buf: &mut [u8; 512]) -> bool {
+    if lba >= 1 << 28 {
+        return false;
+    }
     // Выбор устройства: бит 6 — режим LBA, бит 4 — номер устройства.
     unsafe { write_port_u8(ATA_DEVICE_HEAD, ATA_LBA_MODE | (dev << 4)) };
     // Четыре «холостых» чтения Alternate Status — канон ожидания после
@@ -729,9 +798,9 @@ fn read_sector0(dev: u8, buf: &mut [u8; 512]) -> bool {
     // Полный task file для чтения одного сектора по LBA 0.
     unsafe {
         write_port_u8(ATA_SECTOR_COUNT, 1);
-        write_port_u8(ATA_LBA_LOW, 0);
-        write_port_u8(ATA_LBA_MID, 0);
-        write_port_u8(ATA_LBA_HIGH, 0);
+        write_port_u8(ATA_LBA_LOW, lba as u8);
+        write_port_u8(ATA_LBA_MID, (lba >> 8) as u8);
+        write_port_u8(ATA_LBA_HIGH, (lba >> 16) as u8);
         write_port_u8(ATA_COMMAND, ATA_CMD_READ_SECTORS);
     }
 
@@ -806,11 +875,8 @@ pub extern "C" fn disk_task() {
     // устройство с загрузочным MBR. Устройство не хардкодится: порядок
     // `-drive` в командной строке QEMU может оказаться любым, и при
     // валидационном прогоне master порой занят dummy-образом.
-    if !DISK_INIT.swap(true, Ordering::Relaxed) {
-        unsafe { write_port_u8(ATA_DEVICE_CONTROL, ATA_DC_NIEN) };
-        DISK_DEV.store(probe_disk_dev(), Ordering::Relaxed);
-    }
-    let dev = DISK_DEV.load(Ordering::Relaxed);
+    // (`boot_disk` идемпотентна: магазин программ мог вызвать её раньше.)
+    let dev = boot_disk();
 
     // Буфер сектора — локальный, на стеке нейрона: его стек — 4096 байт
     // (выделен аллокатором как `"disk"`), 512-байтный кадр влезает с
@@ -840,19 +906,7 @@ pub extern "C" fn disk_task() {
             payload,
         );
 
-        if crate::DISPATCHER
-            .lock()
-            .as_mut()
-            .map(|d| d.send(msg))
-            .is_some_and(|r| r.is_ok())
-        {
-            // Сигнал сам распространяется по контуру: диск будит Таламуса,
-            // тот фильтрует ввод и перенаправляет в Кору (WP-5). Лок
-            // SCHEDULER — отдельным блоком, не вложенным в DISPATCHER.
-            if let Some(s) = crate::SCHEDULER.lock().as_mut() {
-                s.wake_up(THALAMUS_NEURON_ID);
-            }
-        }
+        crate::ipc::transmit(crate::ipc::Path::DiskToThalamus, msg);
     } else {
         // Устройства нет, оно не отвечает, или это не загрузочный
         // накопитель (пустой dummy-образ валидации: сектор 0 — нули,
@@ -1790,12 +1844,7 @@ pub extern "C" fn net_task() {
             // блоком, как у остальных органов чувств. Переполнение
             // почтового ящика Таламуса подавляем: ядро не должно падать
             // из-за потока кадров.
-            if crate::DISPATCHER
-                .lock()
-                .as_mut()
-                .map(|d| d.send(msg))
-                .is_some_and(|r| r.is_ok())
-            {
+            if crate::ipc::transmit(crate::ipc::Path::NetToThalamus, msg) {
                 forwarded += 1;
             }
 
@@ -1817,15 +1866,6 @@ pub extern "C" fn net_task() {
             i = (i + 1) % NUM_RX_DESC;
             NET_NEXT_TO_CHECK.store(i as u8, Ordering::Relaxed);
             processed += 1;
-        }
-    }
-
-    // Сигнал должен сам распространяться по контуру: сеть будит Таламуса,
-    // тот фильтрует ввод и перенаправляет в Кору (WP-5). Лок SCHEDULER —
-    // отдельным блоком, не вложенным в DISPATCHER (ordering см. CONTEXT §5).
-    if forwarded > 0 {
-        if let Some(s) = crate::SCHEDULER.lock().as_mut() {
-            s.wake_up(THALAMUS_NEURON_ID);
         }
     }
 
