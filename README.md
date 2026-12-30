@@ -45,8 +45,6 @@ PureMind_Kernel/    ядро (Rust, no_std, ELF x86_64-unknown-none): 21 мод�
 user/               программа Коры Ring 3 (cortex_user; обучение с подкреплением)
 tools/              boot.S, mkdisk.py, elf2efi.py, build.sh, test.sh, harness.py
 cortex/             host-процесс Коры (Этап V, Windows-era; стендом не проверяется)
-kernel-master/      ЧУЖОЙ КОД: Redox OS — только референс-понятия, в сборке не
-                    участвует; планируется к удалению из репозитория
 archive/            устаревшие документы и артефакты прошлых этапов
 ```
 
