@@ -77,7 +77,8 @@ global_asm!(
     "    jmp preempt_common",
 
     "preempt_common:",
-    "    mov rcx, rbx",          // MSVC ABI: первый аргумент — rcx
+    "    mov rcx, rbx",          // MSVC ABI (uefi): аргумент в rcx
+    "    mov rdi, rbx",          // SysV ABI (none): аргумент в rdi
     "    call {preempt}",        // → rax = указатель блока новой нити
     "    mov rsp, rax",          // переключение стека на новую нить
     "    pop r15",
@@ -110,14 +111,28 @@ mod efi;
 mod paging;
 mod gdt;
 mod sensors;
+mod libm_shim;
+mod syscall;
+mod elf;
+mod memory;
+mod bios;
+mod habits;
+mod limbic;
+mod neurolog;
+mod programs;
 
 use crate::console::UartWriter;
 use core::fmt::Write;
-use crate::ipc::{SynapseDispatcher, SynapseMessage, SignalType, SynapseWeight};
+use crate::ipc::{Path, SignalType, SynapseDispatcher, SynapseMessage, MAX_NEURONS, USER_CORTEX_NEURON_ID};
 use crate::scheduler::{LimbicScheduler, Thread, ThreadState};
 
 // Глобальный планировщик и диспетчер для доступа из задач.
 // spin::Mutex вместо static mut: безопасно при вытеснении (нет UB через &mut static).
+// Глобальный планировщик и диспетчер для доступа из задач.
+// spin::Mutex вместо static mut: безопасно при вытеснении (нет UB через &mut static).
+/// Такты обучения, пропущенные из-за занятого SYNAPSES (best-effort `try_lock`).
+/// Растёт — контур перегружен и обучение молча отстаёт.
+pub static SYNAPSE_SKIPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SCHEDULER: spin::Mutex<Option<LimbicScheduler>> = spin::Mutex::new(None);
 static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(None);
 // Память синапсов (связи между отделами)
@@ -128,20 +143,9 @@ static DISPATCHER: spin::Mutex<Option<SynapseDispatcher>> = spin::Mutex::new(Non
 // WP-10: добавлен четвёртый орган чувств — сеть (e1000), пара [8]/[9].
 // WP-12: добавлен путь host-Коры (отдельный от сенсорного сетевого):
 // [10] host-Кора -> Таламус, [11] Таламус -> Кора (cortex-путь).
-static SYNAPSES: spin::Mutex<[SynapseWeight; 12]> = spin::Mutex::new([
-    SynapseWeight::new(0, 1), // [0] Ствол -> Таламус
-    SynapseWeight::new(1, 2), // [1] Таламус -> Кора (heartbeat)
-    SynapseWeight::new(3, 1), // [2] WP-5: COM1-сенсор -> Таламус
-    SynapseWeight::new(1, 2), // [3] WP-5: Таламус -> Кора (COM1-путь)
-    SynapseWeight::new(4, 1), // [4] WP-9: Клавиатура -> Таламус
-    SynapseWeight::new(1, 2), // [5] WP-9: Таламус -> Кора (kbd-путь)
-    SynapseWeight::new(5, 1), // [6] WP-9: Диск -> Таламус
-    SynapseWeight::new(1, 2), // [7] WP-9: Таламус -> Кора (disk-путь)
-    SynapseWeight::new(6, 1), // [8] WP-10: Сеть -> Таламус
-    SynapseWeight::new(1, 2), // [9] WP-10: Таламус -> Кора (net-путь)
-    SynapseWeight::new(6, 1), // [10] WP-12: host-Кора (через сеть) -> Таламус
-    SynapseWeight::new(1, 2), // [11] WP-12: Таламус -> Кора (cortex-путь)
-]);
+use crate::ipc::SYNAPSES;
+
+
 
 pub extern "C" fn noop_task() {
     loop {
@@ -200,7 +204,11 @@ pub extern "C" fn thread_exit() {
 }
 
 #[no_mangle]
-pub extern "C" fn efi_main(image_handle: *mut u8, system_table: *mut u8) -> usize {
+pub extern "efiapi" fn efi_main(image_handle: *mut u8, system_table: *mut u8) -> usize {
+    // Прерывания запрещены до загрузки своей IDT: после ExitBootServices
+    // обработчик таймера прошивки живёт на освобождённой памяти, и тик в
+    // окне между EBS и нашей IDT роняет систему (#UD в коде прошивки).
+    unsafe { core::arch::asm!("cli") }
     unsafe {
         // BootServices-указатель из таблицы системы.
         let bs = crate::efi::boot_services(system_table);
@@ -235,6 +243,9 @@ pub extern "C" fn efi_main(image_handle: *mut u8, system_table: *mut u8) -> usiz
             if status == crate::efi::EFI_SUCCESS {
                 crate::console::uart_write_str("PureMind: ExitBootServices OK, loading own CR3\r\n");
                 crate::paging::load_cr3(pml4_phys);
+                crate::paging::enable_nxe();
+                // Прошивка больше не нужна: прерывания запрещены до своей IDT.
+                unsafe { core::arch::asm!("cli") }
                 break;
             }
 
@@ -256,17 +267,160 @@ pub extern "C" fn efi_main(image_handle: *mut u8, system_table: *mut u8) -> usiz
     0
 }
 
-fn kernel_main() {
+/// Переслать сигнал, принятый Корой ядра, **всем** программам Ring 3.
+///
+/// payload = [тип сигнала, орган-источник (payload[1] гейта), payload[0]].
+fn forward_to_user_cortex(msg: &SynapseMessage) {
+    let mut payload = [0u8; 32];
+    payload[0] = msg.signal_type as u8;
+    payload[1] = msg.payload[1];
+    payload[2] = msg.payload[0];
+    // Адресаты собираются под локом планировщика, а сигналы идут через
+    // синапс `CortexToUserCortex` уже без лока: `transmit` сам берёт лок,
+    // чтобы возбудить нейрон (Этап IX).
+    let (targets, count) = {
+        let mut guard = SCHEDULER.lock();
+        let Some(sched) = guard.as_mut() else { return };
+        let mut ids = [0u32; MAX_NEURONS];
+        let mut n = 0;
+        for slot in sched.threads.iter() {
+            if let Some(t) = slot.as_ref().filter(|t| t.is_user) {
+                ids[n] = t.id;
+                n += 1;
+            }
+        }
+        (ids, n)
+    };
+    for id in &targets[..count] {
+        let forwarded = SynapseMessage::new(2, *id, SignalType::Data, msg.priority, payload);
+        crate::ipc::transmit(Path::CortexToUserCortex, forwarded);
+    }
+}
+
+/// Загрузить и запустить программы Ring 3 (нейроны 7, 8, …): каждая в своём
+/// окне региона, со своими кадрами кода, данных и стека.
+///
+/// WP-26: образы программ читаются с системного диска (`programs.rs`,
+/// магазин `PMOSPROG` на LBA 2048). Если магазин отсутствует или испорчен,
+/// Кора работает со встроенной копией (`include_bytes!`) — это резерв, а не
+/// основной путь: сценарий `programs` доказывает, что на диске исполняется
+/// именно тот образ, который туда записали, без пересборки ядра.
+fn start_user_cortex() -> Result<(), &'static str> {
+    /// Резервная копия программы: с ней Кора работает без магазина на диске.
+    const CORTEX_ELF: &[u8] = include_bytes!("../user/cortex_user.elf");
+    crate::paging::debug_dump();
+    match crate::programs::init(crate::sensors::boot_disk()) {
+        Ok(n) => {
+            let _ = writeln!(UartWriter, "programs: {} from disk store (LBA {})", n, crate::programs::STORE_LBA);
+            for i in 0..n {
+                let _ = writeln!(
+                    UartWriter,
+                    "programs: [{}] {} {} bytes",
+                    i,
+                    crate::programs::name(i).unwrap_or("?"),
+                    crate::programs::image(i).map_or(0, |img| img.len())
+                );
+            }
+        }
+        Err(why) => {
+            let _ = writeln!(UartWriter, "programs: disk store unavailable ({why}) - built-in copy");
+        }
+    }
+    for i in 0..crate::ipc::USER_PROGRAM_COUNT as u64 {
+        let id = crate::ipc::USER_CORTEX_NEURON_ID + i as u32;
+        let window = crate::paging::USER_VA_BASE + i * crate::paging::USER_PROGRAM_WINDOW;
+        let image = crate::programs::image(i as usize).unwrap_or(CORTEX_ELF);
+        let (entry, pages) = crate::elf::load_windowed(image, window)?;
+        let stack_pages = crate::elf::map_stack(window)?;
+        let kernel_stack = crate::allocator::allocate_stack_for(4096, "usercortex")
+            .ok_or("no kernel stack")?;
+        let thread = Thread::new_user(
+            id,
+            kernel_stack,
+            12,
+            entry as usize,
+            crate::elf::stack_top(window) as usize,
+        );
+        {
+            let mut guard = SCHEDULER.lock();
+            let sched = guard.as_mut().ok_or("no scheduler")?;
+            sched.add_thread(thread).map_err(|_| "no slot")?;
+            sched.wake_up(id);
+        }
+        let _ = writeln!(
+            UartWriter,
+            "User program (Ring 3): neuron {} entry={:#x} pages={} stack={}",
+            id, entry, pages, stack_pages
+        );
+    }
+    let _ = writeln!(UartWriter, "paging: frames free={}", crate::paging::frames_free());
+    Ok(())
+}
+
+/// Собственный стек главной нити.
+///
+/// До входа в [`kernel_main`] главная нить работает на чужом стеке —
+/// загрузчика (BIOS, вершина 0x9C000) или прошивки (UEFI). Его размер и
+/// соседние области ядру не подконтрольны: в UEFI-режиме стек прошивки
+/// упирался в образ ядра, и углубление стека (например, чтение магазина
+/// программ из главной нити) портило `.bss`/`.rodata` (DEBT №27). Поэтому
+/// ядро сразу переходит на собственный стек и на старый не возвращается.
+const MAIN_STACK_SIZE: usize = 64 * 1024;
+
+#[repr(align(16))]
+struct MainStack([u8; MAIN_STACK_SIZE]);
+
+static mut MAIN_STACK: MainStack = MainStack([0; MAIN_STACK_SIZE]);
+
+/// Точка входа ядра, общая для обоих путей загрузки: переключиться на
+/// собственный стек главной нити и продолжить на нём.
+pub(crate) fn kernel_main() {
+    let sp = unsafe { core::ptr::addr_of!(MAIN_STACK) as usize } + MAIN_STACK_SIZE;
+    // Выравнивание по SysV: перед `call` RSP кратен 16, после входа в
+    // функцию — RSP % 16 == 8. Назад на старый стек не возвращаемся.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {sp}",
+            "call {entry}",
+            "ud2",
+            sp = in(reg) sp,
+            entry = sym kernel_main_on_stack,
+            options(noreturn),
+        );
+    }
+}
+
+fn kernel_main_on_stack() {
     let mut stdout = UartWriter;
     let _ = stdout.clear();
-    let _ = stdout.write_fmt(format_args!("Hello, Pure Mind OS! (bare-UEFI loader)\r\n"));
+    let loader = if crate::bios::BOOT_SOURCE.load(core::sync::atomic::Ordering::Relaxed) == 1 {
+        "own BIOS bootloader"
+    } else {
+        "UEFI loader"
+    };
+    let _ = stdout.write_fmt(format_args!("Hello, Pure Mind OS! ({loader})\r\n"));
     let _ = stdout.write_fmt(format_args!("Kernel successfully awake.\r\n"));
 
     let _ = stdout.write_fmt(format_args!("Initializing Plasticity System...\r\n"));
 
+
+    // Временная IDT на селекторах прошивки: пока своя GDT не загружена,
+    // исключение в ядре увидит наш обработчик, а не мёртвую прошивка.
+    crate::interrupts::InterruptManager::init();
+    let _selectors = crate::gdt::init();
+    // Основная IDT — уже на наших селекторах (записи запоминают CS).
+    crate::interrupts::InterruptManager::init();
+
     // Стеки нейронов — из аллокатора WP-2 (динамические, с учётом владельца).
     // Заменяют статические STACK_*: снимают warning static_mut_refs и дают
     // Стволу программную изоляцию регионов (allocator::regions_of).
+    // GDT — до IDT: записи IDT запоминают текущий селектор кода.
+    // С этого момента исключение в ядре попадает в наш обработчик, а не в прошивку.
+    // InterruptManager захватит CS/SS уже из нашей GDT для кадров iretq нитей.
+    // WP-3: полная 256-векторная IDT — после GDT: захватывает уже наши CS/SS.
+
+
+    // WP-3: полная 256-векторная IDT + маскировка 8259 (таймер — LAPIC на 0x20).
     let stack_stem = crate::allocator::allocate_stack_for(4096, "stem");
     let stack_thalamus = crate::allocator::allocate_stack_for(4096, "thalamus");
     let stack_cortex = crate::allocator::allocate_stack_for(4096, "cortex");
@@ -297,11 +451,6 @@ fn kernel_main() {
         };
 
     // WP-18: своя GDT (kernel+user сегменты + TSS). Загружаем ДО IDT —
-    // InterruptManager захватит CS/SS уже из нашей GDT для кадров iretq нитей.
-    let _selectors = crate::gdt::init();
-
-    // WP-3: полная 256-векторная IDT + маскировка 8259 (таймер — LAPIC на 0x20).
-    crate::interrupts::InterruptManager::init();
 
     *DISPATCHER.lock() = Some(SynapseDispatcher::new());
 
@@ -310,10 +459,64 @@ fn kernel_main() {
         // --- ФУНКЦИОНАЛЬНЫЕ ОТДЕЛЫ МОЗГА ---
 
         // 1. Ствол (Stem) - Генерирует импульсы
+        //
+        // WP-19/20: Ствол исполняет запросы из Ring 3 (`SystemRequest`):
+        // каждое действие выполняется здесь, в Ring 0, результат уходит
+        // обратно Коре Ring 3 сообщением `StemReply` (её будит отправитель).
         extern "C" fn stem_task() {
             if let Some(disp) = DISPATCHER.lock().as_mut() {
                 let msg = SynapseMessage::new(0, 1, SignalType::LifePulse, 20, [0xAA; 32]);
                 let _ = disp.send(msg);
+            }
+            loop {
+                let msg = DISPATCHER
+                    .lock()
+                    .as_mut()
+                    .and_then(|d| d.receive(0));
+                let Some(msg) = msg else { break };
+                if msg.signal_type != SignalType::SystemRequest {
+                    continue;
+                }
+                let request = crate::syscall::Request::from_payload(&msg.payload);
+                let reply = crate::syscall::execute(&request, msg.source_id);
+                let mut payload = [0u8; 32];
+                payload[..8].copy_from_slice(&[reply.status as u8, (reply.status >> 8) as u8,
+                    (reply.status >> 16) as u8, (reply.status >> 24) as u8,
+                    reply.arg as u8, (reply.arg >> 8) as u8, (reply.arg >> 16) as u8, (reply.arg >> 24) as u8]);
+                payload[8..32].copy_from_slice(&reply.data);
+                let success = reply.status == 0;
+                // Обучение с конкуренцией: успех по сигналу органа укрепляет
+                // его путь и ослабляет пути остальных органов.
+                if success && request.organ() != 0 {
+                    crate::memory::reinforce_organ(request.organ());
+                }
+                let reply_msg = SynapseMessage::new(
+                    0,
+                    msg.source_id,
+                    SignalType::StemReply,
+                    20,
+                    payload,
+                );
+                let sent = crate::ipc::transmit(Path::StemToUserCortex, reply_msg);
+                // Этап VIII (WP-29), базальные ганглии: Кора ответила на стимул
+                // `data[1]` органа `data[0]` действием, и исход известен —
+                // привычка (`habits::observe`) крепнет или слабеет.
+                if request.action == crate::syscall::action::PROBE {
+                    crate::habits::observe(
+                        request.organ() as u8,
+                        request.data[1],
+                        request.action,
+                        request.arg,
+                        success,
+                    );
+                }
+                // Обучение (Этап IX, WP-32): исход действия — сигнал лимбической
+                // системе. Дофамин усиливает *все* синапсы со свежим следом —
+                // весь путь «орган → Таламус → Кора Ring 3 → Ствол», который
+                // привёл к результату; неудача ослабляет его же.
+                if sent {
+                    crate::limbic::reward(if success { 1 } else { -1 });
+                }
             }
         }
 
@@ -349,19 +552,16 @@ fn kernel_main() {
                         // deadlock; диагностировано в QEMU на WP-9). Гейт в
                         // Кору уходит в любом случае — контур не ломается,
                         // обучение отстаёт на один такт.
-                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[0].strengthen();
-                            10 + syn[0].weight
-                        } else {
-                            10
-                        };
-                        if let Some(s) = SCHEDULER.lock().as_mut() {
-                            s.wake_up(2);
-                        }
+                        // Импульс жизни — это сигнал ствола таламусу
+                        // (проход по `StemToThalamus`); ответ таламуса коре —
+                        // фоновый гейт бодрствования: он лишь подпитывает
+                        // потенциал Коры (W_AROUSAL) и сам её не будит.
+                        SYNAPSES[Path::StemToThalamus as usize].passage();
                         let gate_msg = SynapseMessage::new(
-                            1, 2, SignalType::ThalamicGate, dynamic_priority, [0xBB; 32],
+                            1, 2, SignalType::ThalamicGate,
+                            crate::ipc::W_AROUSAL, [0xBB; 32],
                         );
-                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                        crate::ipc::transmit(Path::ThalamusToCortex, gate_msg);
                     }
                     SignalType::Data => {
                         // Сенсорный ввод от органа чувств. WP-9: Таламус
@@ -385,27 +585,25 @@ fn kernel_main() {
                             crate::sensors::NET_NEURON_ID => 8,    // e1000 (WP-10)
                             _ => continue, // неизвестный орган — шум, drop
                         };
-                        // Best-effort: то же правило, что и для LifePulse —
-                        // нейрон не ждёт SYNAPSES (подробности в комментарии
-                        // ветки LifePulse выше).
-                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[sens_syn].strengthen();
-                            10 + syn[sens_syn].weight
-                        } else {
-                            10
+                        // Гейт уходит в Кору по синапсу «Таламус → Кора»
+                        // этого органа: будит ли он Кору — решает эффективность
+                        // синапса и её потенциал (Этап IX), а не `wake_up`.
+                        let gate_path = match msg.source_id {
+                            crate::sensors::SENSOR_NEURON_ID => Path::ThalamusToCortexCom1,
+                            crate::sensors::KBD_NEURON_ID => Path::ThalamusToCortexKbd,
+                            crate::sensors::DISK_NEURON_ID => Path::ThalamusToCortexDisk,
+                            _ => Path::ThalamusToCortexNet,
                         };
-                        if let Some(s) = SCHEDULER.lock().as_mut() {
-                            s.wake_up(2);
-                        }
                         let mut payload = [0u8; 32];
                         payload[0] = msg.payload[0];
                         // WP-9: идентификатор органа-источника для Коры —
                         // по нему Кора выбирает, какой синапс укрепить.
                         payload[1] = msg.source_id as u8;
                         let gate_msg = SynapseMessage::new(
-                            1, 2, SignalType::SensoryGate, dynamic_priority, payload,
+                            1, 2, SignalType::SensoryGate,
+                            SYNAPSES[gate_path as usize].weight(), payload,
                         );
-                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                        crate::ipc::transmit(gate_path, gate_msg);
                     }
                     SignalType::CortexRequest => {
                         // WP-12: запрос от host-Коры (шлюз сети разобрал
@@ -414,38 +612,22 @@ fn kernel_main() {
                         // Коры, поэтому фильтр `payload[0] == 0` здесь не
                         // применяется. Путь отдельный — пара [10]/[11],
                         // чтобы не смешивать Кору с сетевым органом чувств.
-                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[10].strengthen();
-                            10 + syn[10].weight
-                        } else {
-                            10
-                        };
-                        if let Some(s) = SCHEDULER.lock().as_mut() {
-                            s.wake_up(2);
-                        }
                         let gate_msg = SynapseMessage::new(
-                            1, 2, SignalType::CortexRequest, dynamic_priority, msg.payload,
+                            1, 2, SignalType::CortexRequest,
+                            SYNAPSES[Path::ThalamusToCortexHost as usize].weight(), msg.payload,
                         );
-                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                        crate::ipc::transmit(Path::ThalamusToCortexHost, gate_msg);
                     }
                     SignalType::TaskResult => {
                         // WP-13: результат задачи от host-Коры. Тот же
                         // транспорт, что у запроса, но payload несёт
                         // `task_id` и флаг успеха — Таламус их не
                         // интерпретирует, только доставляет в Кору.
-                        let dynamic_priority = if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[10].strengthen();
-                            10 + syn[10].weight
-                        } else {
-                            10
-                        };
-                        if let Some(s) = SCHEDULER.lock().as_mut() {
-                            s.wake_up(2);
-                        }
                         let gate_msg = SynapseMessage::new(
-                            1, 2, SignalType::TaskResult, dynamic_priority, msg.payload,
+                            1, 2, SignalType::TaskResult,
+                            SYNAPSES[Path::ThalamusToCortexHost as usize].weight(), msg.payload,
                         );
-                        let _ = DISPATCHER.lock().as_mut().map(|d| d.send(gate_msg));
+                        crate::ipc::transmit(Path::ThalamusToCortexHost, gate_msg);
                     }
                     // Шум (Interrupt/SystemRequest/Homeostasis/Emergency и
                     // прочее) — подавляется: Таламус не пускает мусор в Кору.
@@ -475,8 +657,9 @@ fn kernel_main() {
                         // никогда не получил бы процессор обратно (его нет
                         // среди кандидатов `pick_next_thread`), пока Кора
                         // крутится в lock() (WP-9, диагностировано в QEMU).
-                        if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[1].strengthen();
+                        {
+                            // Фоновый гейт не ассоциативен: он только
+                            // подпитал потенциал Коры (см. `ipc::transmit`).
                         }
                     }
                     SignalType::SensoryGate => {
@@ -491,8 +674,30 @@ fn kernel_main() {
                             6 => 9, // e1000 (NET_NEURON_ID, WP-10)
                             _ => 3, // fallback: COM1-путь (не должно быть)
                         };
-                        if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[gate_syn].strengthen();
+                        let _ = gate_syn; // путь отмечен в `transmit` (Этап IX)
+                        // «Сон»: команда `S` по COM1 — мозг записывает веса
+                        // синапсов на диск памяти (memory.rs) и продолжает
+                        // работу с сохранённым состоянием.
+                        if msg.payload[1] == crate::sensors::SENSOR_NEURON_ID as u8
+                            && msg.payload[0] == b'S'
+                        {
+                            let syn = &SYNAPSES;
+                            // Сон — консолидация (гиппокамп): недавний опыт
+                            // переходит из кратковременной памяти (следы
+                            // активности) в долговременную эффективность;
+                            // неиспользованное затухает; всё сохраняется.
+                            let pressure = crate::limbic::slept(crate::interrupts::ticks());
+                            let consolidated = crate::memory::consolidate();
+                            let decayed = crate::memory::decay_unused();
+                            match crate::memory::save() {
+                                Ok(n) => {
+                                    let _ = writeln!(UartWriter, "sleep: consolidated {} recent paths, decayed {} paths, memory saved ({} paths), sleep pressure {} -> 0", consolidated, decayed, n, pressure);
+                                    let _ = writeln!(UartWriter, "sleep: habits saved ({})", crate::habits::count());
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(UartWriter, "sleep: consolidated {} recent paths, decayed {} paths, save failed: {}, sleep pressure {} -> 0", consolidated, decayed, e, pressure);
+                                }
+                            }
                         }
                     }
                     SignalType::CortexRequest => {
@@ -501,9 +706,6 @@ fn kernel_main() {
                         // отдельная пара от сенсорного сетевого пути:
                         // запрос Коры — не «орган чувств», а её
                         // собственная линия связи.
-                        if let Some(mut syn) = SYNAPSES.try_lock() {
-                            syn[11].strengthen();
-                        }
                         // WP-12b: обратный канал — отвечаем host-Коре
                         // кадром CortexSignal (эхо запроса). Кадр кладётся
                         // в TX-очередь, а реальную отправку делает net_task
@@ -518,15 +720,25 @@ fn kernel_main() {
                         // адресует отдельный синапс: карта «задача → путь»
                         // появится вместе с системой задач (WP-14).
                         let success = msg.payload[1] != 0;
-                        if let Some(mut syn) = SYNAPSES.try_lock() {
-                            if success {
-                                syn[11].adjust(2);
-                            } else {
-                                syn[11].adjust(-1);
-                            }
-                        }
+                        // Исход — в лимбическую систему: дофамин учит все
+                        // недавние пути (Этап IX, WP-32), а не один счётчик.
+                        crate::limbic::reward(if success { 1 } else { -1 });
                     }
                     _ => {}
+                }
+                // WP-20: Кора ядра пересылает каждый прошедший сигнал
+                // Коре Ring 3 (нейрон 7) и будит её — это «внимание»:
+                // сенсорный ввод доходит до когнитивного слоя.
+                // Этап VIII (WP-29): прежде чем будить Кору, Таламус
+                // спрашивает базальные ганглии — нет ли на этот стимул
+                // привычки. Есть — Ствол исполняет её сам (дешевле «вспышки»
+                // Коры), и Кора спит; привычка только что угасла или её нет —
+                // стимул уходит Коре.
+                let served = msg.signal_type == SignalType::SensoryGate
+                    && msg.payload[0] != b'S'
+                    && crate::habits::serve(msg.payload[1], msg.payload[0]);
+                if !served {
+                    forward_to_user_cortex(&msg);
                 }
             }
             if let Some(s) = SCHEDULER.lock().as_mut() {
@@ -616,7 +828,35 @@ fn kernel_main() {
 
         *SCHEDULER.lock() = Some(sched);
 
-        let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
+        // Память мозга: если на диске памяти есть сохранённое состояние —
+    // мозг продолжает учиться с того места, где «уснул».
+    {
+        let syn = &SYNAPSES;
+        match crate::memory::load() {
+            Ok(n) => {
+                let (a, b, c, d) = crate::memory::summary();
+                let _ = stdout.write_fmt(format_args!(
+                    "memory: restored {} paths from disk memory (stem->thalamus={} thalamus->cortex={} com1={} user->stem={})\r\n",
+                    n, a, b, c, d
+                ));
+            }
+            Err(e) => {
+                let _ = stdout.write_fmt(format_args!("memory: fresh brain ({})\r\n", e));
+            }
+        }
+        // Процедурная память — привычки (Этап VIII): тот же диск, сектор 2.
+        match crate::habits::load() {
+            Ok(n) => {
+                let _ = stdout.write_fmt(format_args!("habits: restored {} from disk memory\r\n", n));
+            }
+            Err(e) => {
+                let _ = stdout.write_fmt(format_args!("habits: none ({})\r\n", e));
+            }
+        }
+    }
+    // Мозг просыпается отдохнувшим: давление сна отсчитывается от старта.
+    crate::limbic::slept(0);
+    let _ = stdout.write_fmt(format_args!("Plasticity Circuit active: Learning enabled.\r\n"));
 
         // WP-3 шаг 3: прерывания и таймер включаем ДО петли обучения.
         // С этого момента любая нить может быть вытеснена в любой точке —
@@ -660,8 +900,8 @@ fn kernel_main() {
         // свои синапсы — это видимая проверка того, что переключение
         // контекста работает, а не просто крутится главная нить.
         let (w01, w12) = {
-            let syn = SYNAPSES.lock();
-            (syn[0].weight, syn[1].weight)
+            let syn = &SYNAPSES;
+            (SYNAPSES[Path::StemToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortex as usize].weight())
         };
         let _ = stdout.write_fmt(format_args!(
             "Learning test complete. Synapse weights: stem->thalamus={}, thalamus->cortex={}\r\n",
@@ -698,8 +938,8 @@ fn kernel_main() {
         // Вытеснение сработало, если веса продолжили расти и после того,
         // как main перестал уступать процессор.
         let (w01b, w12b) = {
-            let syn = SYNAPSES.lock();
-            (syn[0].weight, syn[1].weight)
+            let syn = &SYNAPSES;
+            (SYNAPSES[Path::StemToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortex as usize].weight())
         };
         let _ = stdout.write_fmt(format_args!(
             "Preemption test complete. Synapse weights: stem->thalamus={}, thalamus->cortex={}\r\n",
@@ -707,6 +947,13 @@ fn kernel_main() {
         ));
 
     let _ = stdout.write_fmt(format_args!("Plasticity Test Finished.\r\n"));
+
+    // WP-20: запустить Кору в Ring 3. Пользовательская программа встроена
+    // в ядро (ELF), копируется в регион Ring 3 и стартует как нейрон 7 на
+    // собственном стеке ядра. До первого сигнала она напечатает свой CPL.
+    if let Err(e) = start_user_cortex() {
+        let _ = stdout.write_fmt(format_args!("FATAL: user programs not started: {}\r\n", e));
+    }
 
     // WP-4: пробуждаем орган чувств. До этого момента сенсор был в Terminated
     // (watchdog его игнорировал — фазы обучения прошли нетронутыми). Теперь
@@ -785,7 +1032,11 @@ fn kernel_main() {
     // орган сработал (его путь укрепляется отдельно от остальных).
     // WP-10: путей четыре — добавлен сетевой (пара [8]/[9]).
     // WP-12: пятый путь — host-Кора (пара [10]/[11]).
-    let mut last_sensory = (1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
+    let mut last_sensory = [1u32; 13];
+    // Ствол следит за жизненными показателями: раз в несколько итераций
+    // печатает состояние каждого нейрона (R — готов/исполняется, S — спит,
+    // T — завершён) и то, кто сейчас владеет процессором.
+    let mut vitals_tick = 0u32;
     loop {
         // Тот же ритм, что в фазе 2: ~2M spin между проверками, чтобы не
         // заливать serial плотным потоком диагностики.
@@ -828,6 +1079,51 @@ fn kernel_main() {
                 s.wake_up(crate::sensors::NET_NEURON_ID);
             }
         }
+
+        vitals_tick += 1;
+        if vitals_tick % 16 == 0 {
+            let mut guard = SCHEDULER.lock();
+            if let Some(s) = guard.as_mut() {
+                let mut states = [b'-'; MAX_NEURONS];
+                for (i, slot) in s.threads.iter().enumerate() {
+                    if let Some(t) = slot.as_ref() {
+                        states[i] = match t.state {
+                            ThreadState::Ready | ThreadState::Running => b'R',
+                            ThreadState::Sleeping => b'S',
+                            ThreadState::Terminated => b'T',
+                        };
+                    }
+                }
+                let mut drops = [0u64; MAX_NEURONS];
+                for (i, c) in crate::ipc::DROPPED_BY_TARGET.iter().enumerate() {
+                    drops[i] = c.load(core::sync::atomic::Ordering::Relaxed);
+                }
+                // Этап IX: потенциалы (кто возбуждён) и число спайков нейронов.
+                let mut p = [0u32; MAX_NEURONS];
+                let mut fired = [0u64; MAX_NEURONS];
+                for (i, slot) in s.threads.iter().enumerate() {
+                    if let Some(t) = slot.as_ref() {
+                        p[i] = t.potential;
+                        fired[i] = t.fired;
+                    }
+                }
+                let _ = stdout.write_fmt(format_args!(
+                    "vitals: states={} current={} ticks={} p={:?} fired={:?} dropped[by target]={:?}\r\n",
+                    core::str::from_utf8(&states).unwrap_or("?"),
+                    s.current_thread,
+                    s.global_ticks,
+                    &p[..9],
+                    &fired[..9],
+                    drops
+                ));
+            }
+        }
+
+        // Журнал нейронов (Этап IX): строки, накопленные нейронами,
+        // выводит главная нить — из нейронов в консоль не пишем.
+        crate::neurolog::drain(|line| {
+            let _ = stdout.write_fmt(format_args!("{}\r\n", line));
+        });
 
         let received = crate::sensors::sensor_bytes();
         if received != last_bytes {
@@ -896,31 +1192,40 @@ fn kernel_main() {
             w_net_t, w_t_net_c,
             w_cx_t, w_t_cx_c,
         ) = {
-            let syn = SYNAPSES.lock();
+            let syn = &SYNAPSES;
             (
-                syn[2].weight, syn[3].weight, // COM1
-                syn[4].weight, syn[5].weight, // клавиатура
-                syn[6].weight, syn[7].weight, // диск
-                syn[8].weight, syn[9].weight, // сеть
-                syn[10].weight, syn[11].weight, // host-Кора
+                SYNAPSES[Path::Com1ToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortexCom1 as usize].weight(), // COM1
+                SYNAPSES[Path::KbdToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortexKbd as usize].weight(), // клавиатура
+                SYNAPSES[Path::DiskToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortexDisk as usize].weight(), // диск
+                SYNAPSES[Path::NetToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortexNet as usize].weight(), // сеть
+                SYNAPSES[Path::HostCortexToThalamus as usize].weight(), SYNAPSES[Path::ThalamusToCortexHost as usize].weight(), // host-Кора
             )
         };
-        let now_sensory = (
+        // WP-20: путь Коры Ring 3 — [12] Кора→Кора(Ring 3), [13] запрос, [14] ответ.
+        let (w_c_to_u, w_u_to_s, w_s_to_u) = {
+            let syn = &SYNAPSES;
+            (SYNAPSES[Path::CortexToUserCortex as usize].weight(),
+             SYNAPSES[Path::UserCortexToStem as usize].weight(),
+             SYNAPSES[Path::StemToUserCortex as usize].weight())
+        };
+        let now_sensory = [
             w_com_t, w_t_com_c,
             w_kbd_t, w_t_kbd_c,
             w_disk_t, w_t_disk_c,
             w_net_t, w_t_net_c,
             w_cx_t, w_t_cx_c,
-        );
+            w_c_to_u, w_u_to_s, w_s_to_u,
+        ];
         if now_sensory != last_sensory {
             last_sensory = now_sensory;
             let _ = stdout.write_fmt(format_args!(
-                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}] net=[{},{}] cortex=[{},{}]\r\n",
+                "thalamic routing: com1=[{},{}] kbd=[{},{}] disk=[{},{}] net=[{},{}] cortex=[{},{}] user=[{},{},{}]\r\n",
                 w_com_t, w_t_com_c,
                 w_kbd_t, w_t_kbd_c,
                 w_disk_t, w_t_disk_c,
                 w_net_t, w_t_net_c,
-                w_cx_t, w_t_cx_c
+                w_cx_t, w_t_cx_c,
+                w_c_to_u, w_u_to_s, w_s_to_u
             ));
         }
     }
@@ -933,6 +1238,24 @@ fn kernel_main() {
 #[panic_handler]
 fn panic_handler(info: &core::panic::PanicInfo) -> ! {
     crate::console::uart_write_str("PANIC");
+    if let Some(loc) = info.location() {
+        crate::console::uart_write_str(" line=");
+        crate::console::uart_write_dec(loc.line() as u64);
+        crate::console::uart_write_str(" file_ptr=");
+        crate::console::uart_write_hex(loc.file().as_ptr() as u64);
+        crate::console::uart_write_str(" len=");
+        crate::console::uart_write_dec(loc.file().len() as u64);
+        crate::console::uart_write_str("\r\n");
+    }
+    if let Some(loc) = info.location() {
+        crate::console::uart_write_str(" line=");
+        crate::console::uart_write_dec(loc.line() as u64);
+        crate::console::uart_write_str(" file_ptr=");
+        crate::console::uart_write_hex(loc.file().as_ptr() as u64);
+        crate::console::uart_write_str(" file_len=");
+        crate::console::uart_write_dec(loc.file().len() as u64);
+        crate::console::uart_write_str("\r\n");
+    }
     use core::any::Any;
     if let Some(msg) = info.payload().downcast_ref::<&'static str>() {
         crate::console::uart_write_str(": ");
@@ -948,4 +1271,11 @@ fn panic_handler(info: &core::panic::PanicInfo) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+/// Точка входа при загрузке собственным загрузчиком (BIOS, WP-25).
+/// Адрес вписывает `tools/mkdisk.py`; аргумент — заголовок загрузчика.
+#[no_mangle]
+pub extern "C" fn _bios_start(boot_info: u64) -> ! {
+    crate::bios::_bios_start(boot_info)
 }

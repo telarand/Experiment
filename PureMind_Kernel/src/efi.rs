@@ -26,11 +26,22 @@ static mut MEMORY_MAP_BUF: [u64; MAP_BUF_BYTES / 8] = [0; MAP_BUF_BYTES / 8];
 #[derive(Clone, Copy)]
 pub struct MemoryDescriptor {
     pub typ: u32,
-    _pad: u32,
+    pub _pad: u32,
     pub phys_start: u64,
-    _virt_start: u64,
+    pub _virt_start: u64,
     pub num_pages: u64,
     pub attribute: u64,
+}
+
+impl MemoryDescriptor {
+    pub const ZERO: MemoryDescriptor = MemoryDescriptor {
+        typ: 0,
+        _pad: 0,
+        phys_start: 0,
+        _virt_start: 0,
+        num_pages: 0,
+        attribute: 0,
+    };
 }
 
 /// Снимок карты памяти для построения identity-map.
@@ -41,7 +52,7 @@ pub struct MemoryMap {
     pub descriptor_ptr: *const MemoryDescriptor,
 }
 
-type GetMemoryMapFn = unsafe extern "C" fn(
+type GetMemoryMapFn = unsafe extern "efiapi" fn(
     memory_map_size: *mut usize,
     memory_map: *mut MemoryDescriptor,
     map_key: *mut usize,
@@ -49,22 +60,22 @@ type GetMemoryMapFn = unsafe extern "C" fn(
     descriptor_version: *mut u32,
 ) -> usize;
 
-type ExitBootServicesFn = unsafe extern "C" fn(image_handle: *mut u8, map_key: usize) -> usize;
+type ExitBootServicesFn = unsafe extern "efiapi" fn(image_handle: *mut u8, map_key: usize) -> usize;
 
 /// Указатель на BootServices из таблицы системы.
 pub unsafe fn boot_services(system_table: *mut u8) -> *const u8 {
     // SAFETY: system_table — валидный указатель прошивки; смещение +96 известно.
-    unsafe { *((system_table as usize + ST_BOOT_SERVICES) as *const usize) as *const u8 }
+    unsafe { core::ptr::read_unaligned((system_table as usize + ST_BOOT_SERVICES) as *const usize) as *const u8 }
 }
 
 unsafe fn get_memory_map_fn(bs: *const u8) -> GetMemoryMapFn {
     // SAFETY: смещение +56 внутри таблицы Boot Services.
-    unsafe { core::mem::transmute(*((bs as usize + BS_GET_MEMORY_MAP) as *const usize)) }
+    unsafe { core::mem::transmute(core::ptr::read_unaligned((bs as usize + BS_GET_MEMORY_MAP) as *const usize)) }
 }
 
 unsafe fn exit_boot_services_fn(bs: *const u8) -> ExitBootServicesFn {
     // SAFETY: смещение +232 внутри таблицы Boot Services.
-    unsafe { core::mem::transmute(*((bs as usize + BS_EXIT_BOOT_SERVICES) as *const usize)) }
+    unsafe { core::mem::transmute(core::ptr::read_unaligned((bs as usize + BS_EXIT_BOOT_SERVICES) as *const usize)) }
 }
 
 /// Получить карту памяти. Буфер статический (64 КиБ).

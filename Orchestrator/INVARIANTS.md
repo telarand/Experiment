@@ -179,6 +179,9 @@
 
 ## 6. Технический долг (из `TECHNICAL_DEBT_ANALYSIS.md` + статус после WP-0)
 
+> 2026-12-29: новые инварианты Ring 3 — в `CONTEXT.md` §4 и комментариях
+> `syscall.rs`/`scheduler.rs`; текущий долг — `CONTEXT.md` §5.
+
 1. ~~**`static mut` UB** (высокий риск) — `SCHEDULER`/`DISPATCHER`/`SYNAPSES`.~~
    ✅ **Закрыто в WP-0** — переведены на `spin::Mutex`.
    ⚠️ Остаток: только `static mut IDT` (`interrupts.rs`) — технически обоснован

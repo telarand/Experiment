@@ -2,6 +2,88 @@
 
 Это практическое руководство по сборке, запуску и тестированию ядра Pure Mind OS в QEMU.
 
+## ⚡ Быстрый старт (Linux/macOS, 2026-12-29)
+
+Нужны `qemu-system-x86_64` (с `seabios`/`vgabios`-rom), `rustup`, Python 3.
+
+```
+tools/build.sh     # ядро → PureMind_Kernel/build/puremind_kernel.efi + disk.img
+tools/test.sh      # программа Ring 3 + ядро + все сценарии стенда в ОБОИХ режимах
+```
+
+Один сценарий с сохранением каталога прогона (serial-лог — `serial.log`):
+
+```
+python3 tools/harness.py --scenario ring3 --workdir /tmp/pmos --keep
+python3 tools/harness.py --boot bios --scenario smoke --keep   # собственный загрузчик
+```
+
+Сценарии: `smoke` (контур, органы чувств), `ring3` (Кора в Ring 3,
+изоляция, энергия), `memory` (память на диске; QEMU запускается дважды с
+одним raw-образом `brain.img`), `learning` (затухание и конкуренция путей),
+`programs` (только `--boot bios`: программы Ring 3 читаются из магазина на
+диске; вариант программы с меткой `PMOS_PROGRAM_TAG=updated` записывается
+на диск без пересборки ядра, второй прогон — с испорченной записью магазина),
+`neuron` (Этап IX: порог и суммация — `neuron 2: subthreshold … < 800` и
+`neuron 2: fired … >= 800`; рост пути по Хеббу; `limbic: dopamine +4` и
+`limbic: N recent paths credited`; после `X` — `limbic: fear … thresholds
+halved` и срабатывание при пороге 400; `S` — `sleep pressure N -> 0`),
+`conditioning` (только `--boot bios`, Этап VIII: два прогона с одним
+`brain.img` — в первом мир «награждает» сектор 1002, во втором — 1000; Кора
+учится, привычка формируется, сохраняется при «сне», восстанавливается,
+угасает и заменяется новой).
+Ввод в COM1 идёт через serial-сокет QEMU.
+
+**Магазин программ** (WP-26) лежит на диске с LBA 2048: заголовок
+`PMOSPROG` и слоты образов по 64 сектора. Записывает `tools/mkdisk.py
+kernel.elf disk.img program.elf ...` (build.sh передаёт туда
+`user/cortex_user.elf`). Программы должны линковаться как PIE
+(`user/.cargo/config.toml`): загрузчик применяет их перемещения для сдвига
+окна и отказывается грузить образ с абсолютными адресами линковки.
+
+**Мир для обучения** (Этап VIII): секторы 1000..1003 системного диска;
+`PROBE` (действие syscall №3) возвращает status 0, если сектор начинается
+меткой `PM`. Стенд (`scenario_conditioning`) ставит метку в нужный сектор
+сам; вручную — запишите `PM` в начало сектора 1000+k образа диска и пошлите
+`t` в COM1. Диск памяти (primary slave, `brain.img`): секторы 0–1 — веса
+синапсов, 2 — привычки (`PMHAB`), 16+ — блоки памяти программ (16 — нейрон 7).
+
+**Диагностика мозга** (Этап IX): `vitals: … p=[…] fired=[…]` — потенциалы
+нейронов 0..8 и число их спайков; `thalamic routing: com1=[w1,w2] kbd=…
+disk=… net=… cortex=… user=[…]` — эффективности синапсов (100..=1000;
+врождённые дуги 1000, наивные пути 400). Строки `neuron N: fired/subthreshold`
+и `limbic: …` пишутся нейронами в буфер и выводятся главной нитью — из
+нейронов в консоль не пишут (иначе рвутся строки программы Коры).
+
+**Бюджет ядра**: загрузчик читает LOAD-часть ядра с LBA 64, 1536 секторов
+(768 КиБ) — `KERNEL_SECTORS` в `tools/boot.S`, `tools/mkdisk.py` и
+`KERNEL_FILE_SECTORS` в `bios.rs` должны совпадать. Если ядро вырастет,
+`mkdisk` остановит сборку (раньше отказ глотался — DEBT №29).
+
+**Два режима загрузки** (`--boot uefi|bios`, по умолчанию uefi):
+- `uefi` — прошивка OVMF грузит `BOOTX64.EFI` с FAT-диска (исторический путь);
+- `bios` — **собственный загрузчик** (`tools/boot.S` + `tools/mkdisk.py`,
+  продукт `PureMind_Kernel/build/disk.img`): SeaBIOS → stage2 → long mode →
+  ядро, без OVMF и без конвертера elf2efi. Ручной запуск: 
+  `qemu-system-x86_64 -m 512M -drive file=PureMind_Kernel/build/disk.img,format=raw -serial stdio`.
+  В BIOS-режиме таймер калибруется так же, но фазы дольше — таймауты стенда
+  рассчитаны на это.
+
+### Ловушки среды (проверено на себе)
+
+- **Ядро — ELF**: `tools/build.sh` собирает `x86_64-unknown-none` и конвертирует
+  `tools/elf2efi.py`; база линковки `0x10000000` должна быть свободна в RAM
+  гостя (иначе образ грузится в другое место и ядро падает). Резервный режим
+  PE: `tools/use_build_mode.sh pe`.
+- **Инструмент**: только `nightly-2026-10-25` из `rust-toolchain.toml` — на
+  свежих nightly `compiler_builtins` тянет `fmal`/`rintl` (см. `libm_shim.rs`).
+- **OVMF + serial-сокет**: не подключайтесь к сокету до окончания загрузки
+  прошивки — её консоль замирает. И обязательно читайте сокет, иначе QEMU
+  снимает бит «UART готов» и ядро останавливается в опросе.
+- **QEMU без root**: пакеты `qemu-system-x86` и `seabios` можно распаковать
+  (`dpkg-deb -x`) в домашний каталог и запускать с `LD_LIBRARY_PATH` и `-L`.
+- **Диск памяти** — primary slave: `-drive file=brain.img,format=raw,if=ide,index=1`.
+
 ## 📋 Предварительные требования
 
 ### Основные инструменты

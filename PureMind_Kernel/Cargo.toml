@@ -3,6 +3,13 @@ name = "puremind_kernel"
 version = "0.1.0"
 edition = "2021"
 
+[profile.release]
+panic = "abort"
+strip = false
+
+[profile.dev]
+panic = "abort"
+
 [dependencies]
 x86_64 = "0.15.5"
 spin = "0.9"

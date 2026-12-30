@@ -1,0 +1,20 @@
+[package]
+name = "cortex_user"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Кора Ring 3: bare-metal, без std, без паники (обработчика паники нет).
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
+
+[dependencies]

@@ -16,6 +16,11 @@ use x86_64::instructions::tables::load_tss;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
+use core::sync::atomic::{AtomicU16, Ordering};
+
+/// Селекторы user-сегментов (RPL 3) — их кладут в кадры iretq user-потоков.
+pub static USER_CS: AtomicU16 = AtomicU16::new(0);
+pub static USER_SS: AtomicU16 = AtomicU16::new(0);
 
 /// Стек ядра для перехода Ring 3 -> Ring 0 (TSS.RSP0).
 const KERNEL_STACK_SIZE: usize = 16 * 1024;
@@ -37,20 +42,26 @@ pub struct Selectors {
 /// Перезагрузка CS дальним возвратом (`lgdt` не меняет CS).
 ///
 /// На входе rcx = новый селектор CS (MSVC ABI: первый аргумент в rcx).
+/// Селектор, которым перезагружается CS: ассемблер читает его из памяти, а не
+/// из регистра аргумента — так вставка не зависит от ABI (MSVC или SysV).
+static RELOAD_CS: AtomicU16 = AtomicU16::new(0);
 core::arch::global_asm!(
     ".global pmos_reload_cs",
     "pmos_reload_cs:",
-    "    push rcx",                       // селектор нового CS (8 байт на стек)
+    "    movzx eax, word ptr [rip + {sel}]",  // селектор нового CS
+    "    push rax",                           // 8 байт на стеке
     "    lea rax, [rip + pmos_reload_cs_after]",
-    "    push rax",                       // адрес возврата
-    "    retfq",                          // pops RIP, затем CS
+    "    push rax",                           // адрес возврата
+    "    retfq",                              // снимает RIP, затем CS
     "pmos_reload_cs_after:",
     "    ret",
+    sel = sym RELOAD_CS,
 );
-
 extern "C" {
-    fn pmos_reload_cs(cs: u16);
+    fn pmos_reload_cs();
 }
+
+
 
 /// Инициализировать GDT + TSS: загрузить GDT, перезагрузить сегменты, `ltr`.
 ///
@@ -72,13 +83,16 @@ pub fn init() -> Selectors {
         // lgdt. Кэшированные дескрипторы текущих CS/SS валидны до явной
         // перезагрузки — поэтому сразу после загрузки перезагружаем сегменты.
         GDT.load();
-        pmos_reload_cs(kernel_code.0);
+        RELOAD_CS.store(kernel_code.0, Ordering::Relaxed);
+        pmos_reload_cs();
         SS::set_reg(kernel_data);
         DS::set_reg(kernel_data);
         ES::set_reg(kernel_data);
 
         // TSS -> TR (нужен для 3->0 по прерыванию/syscall).
         load_tss(tss_sel);
+        USER_CS.store((user_code.0 & !3) | 3, Ordering::Relaxed);
+        USER_SS.store((user_data.0 & !3) | 3, Ordering::Relaxed);
 
         Selectors {
             kernel_code: kernel_code.0,
@@ -89,4 +103,21 @@ pub fn init() -> Selectors {
             tss: tss_sel.0,
         }
     }
+}
+
+/// Стек ядра, на который процессор переходит при прерывании/syscall из Ring 3.
+///
+/// Один общий стек на все user-потоки не годится: контекст вытесненного
+/// user-потока хранится на его стеке ядра (трамплин сохраняет регистры на
+/// текущем стеке, а для Ring 3 это всегда `RSP0`). Поэтому планировщик
+/// перед каждым переходом к user-потоку ставит сюда вершину **его** стека.
+pub fn set_rsp0(top: u64) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] = VirtAddr::new(top);
+    }
+}
+
+/// Адрес вершины стека ядра user-потока: `stack` — его стек ядра.
+pub fn kernel_stack_top(stack: &[u8]) -> u64 {
+    ((stack.as_ptr() as usize + stack.len()) & !0xF) as u64
 }

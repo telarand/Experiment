@@ -99,3 +99,39 @@ impl core::fmt::Write for UartWriter {
         Ok(())
     }
 }
+
+/// Шестнадцатеричный вывод без `0x` — для адресов в аварийной диагностике.
+pub fn uart_write_hex(value: u64) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = [0u8; 16];
+    let mut i = 16;
+    let mut v = value;
+    loop {
+        i -= 1;
+        buf[i] = DIGITS[(v & 0xF) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        uart_write_byte(b);
+    }
+}
+
+/// Инициализация COM1: под OVMF её делает прошивка, под SeaBIOS — не всегда.
+pub fn uart_init() {
+    static INIT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    if INIT.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        outb(0x3F9, 0x00); // IER = 0
+        outb(0x3FB, 0x80); // DLAB = 1
+        outb(0x3F8, 0x01); // divisor = 1 (115200)
+        outb(0x3F9, 0x00);
+        outb(0x3FB, 0x03); // 8N1, DLAB = 0
+        outb(0x3FA, 0xC7); // FIFO
+    }
+}
