@@ -556,7 +556,7 @@ fn kernel_main_on_stack() {
                         // (проход по `StemToThalamus`); ответ таламуса коре —
                         // фоновый гейт бодрствования: он лишь подпитывает
                         // потенциал Коры (W_AROUSAL) и сам её не будит.
-                        SYNAPSES[Path::StemToThalamus as usize].passage();
+                        SYNAPSES[Path::StemToThalamus as usize].pre_spike();
                         let gate_msg = SynapseMessage::new(
                             1, 2, SignalType::ThalamicGate,
                             crate::ipc::W_AROUSAL, [0xBB; 32],

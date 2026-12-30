@@ -188,6 +188,10 @@ def scenario_smoke(guest, checks):
     t = guest
     checks.that("handoff: свои таблицы страниц (UEFI или BIOS-загрузчик)",
                 lambda: t.wait_for(r"(on own page tables|own paging active, no firmware)"))
+    # Низкий уровень фиксирован стендом (ответ на «хрупкость среды»): сегменты
+    # CS=0x8/SS=0x10 — селекторы СВОЕЙ GDT, загруженной ядром до контура.
+    checks.that("своя GDT загружена: CS=0x8 SS=0x10 (селекторы своего GDT)",
+                lambda: t.wait_for(r"APIC_BASE = 0x[0-9a-f]+ \(EXTD=\w+\), CS=0x8 SS=0x10"))
     checks.that("прерывания и таймер включены", lambda: t.wait_for(r"LAPIC timer active"))
     t.wait_for(r"Learning test complete\. Synapse weights: stem->thalamus=\d+, thalamus->cortex=\d+")
     w = re.search(r"stem->thalamus=(\d+), thalamus->cortex=(\d+)", t.text())
@@ -202,8 +206,8 @@ def scenario_smoke(guest, checks):
     t.send(b"HELLO")
     checks.that("COM1: принято 5 байт",
                 lambda: t.wait_for(r"sensor: 5 bytes received, 0 overruns", start=end, timeout=30))
-    # Этап IX: путь COM1 — врождённая дуга (эффективность 1000): Хебб и дофамин
-    # после успехов держат её на пределе.
+    # Этап IX/X: путь COM1 — врождённая дуга (эффективность 1000): STDP (импульс
+    # → спайк Коры) и дофамин после успехов держат её на пределе.
     checks.that("COM1: путь на пределе эффективности (com1=[1000,1000])",
                 lambda: t.wait_for(r"com1=\[1000,1000\]", start=end, timeout=30))
     # Нейрон «интегрируй-и-срабатывай»: сильный синапс доводит Кору до порога
@@ -628,14 +632,14 @@ def scenario_neuron(guest, checks):
     checks.that("суммация: слабый импульс + фон дошли до порога — Кора сработала (>= 800)",
                 lambda: t.wait_for(r"neuron 2: fired #\d+ \(p=\d+ >= 800, via ThalamusToCortex\w+\)", start=end, timeout=60))
 
-    # 3. Хебб: активный путь органа чувств растёт от одних проходов, без
-    #    награды: его эффективность монотонно приближается к 1000.
+    # 3. STDP: путь растёт, когда его импульсы ПРЕДСКАЗЫВАЮТ спайк Коры
+    #    (импульс → срабатывание = LTP); награды для роста не нужно.
     boot = len(t.text())
     t.wait_for(r"thalamic routing: .*disk=\[(\d+),", start=boot, timeout=60)
     first = int(re.search(r"thalamic routing: .*disk=\[(\d+),", t.text()[boot:]).group(1))
-    checks.that("Хебб: путь диска растёт от проходов и доходит до 900+ (без награды)",
+    checks.that("STDP: причинный путь диска растёт до 900+ (импульс → спайк Коры, без награды)",
                 lambda: t.wait_for(rf"thalamic routing: .*disk=\[(9\d\d|1000),", start=boot, timeout=180))
-    checks.cond(f"Хебб: рост зафиксирован ({first} → 900+)", first < 900, f"первое значение {first}")
+    checks.cond(f"STDP: рост зафиксирован ({first} → 900+)", first < 900, f"первое значение {first}")
 
     # 4. Дофамин: успех действия — кредит всем недавним путям, а не одному счётчику.
     before = len(t.text())

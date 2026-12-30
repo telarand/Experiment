@@ -370,6 +370,14 @@ impl LimbicScheduler {
             thread.fired += 1;
             let fired = thread.fired;
             drop(thread);
+            // Постсинаптический спайк (Этап X, STDP): все синапсы, чьи импульсы
+            // пришли к этому нейрону незадолго до срабатывания, усиливаются
+            // (LTP); их след поста ставится — поздние импульсы ослабнут (LTD).
+            for syn in crate::ipc::SYNAPSES.iter() {
+                if syn.target_id == id {
+                    syn.post_spike();
+                }
+            }
             self.wake_up(id);
             crate::neurolog::emit(|l| {
                 l.push("neuron ").num(id as u64).push(": fired #").num(fired);

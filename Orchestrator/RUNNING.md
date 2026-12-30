@@ -24,8 +24,8 @@ python3 tools/harness.py --boot bios --scenario smoke --keep   # собстве�
 `programs` (только `--boot bios`: программы Ring 3 читаются из магазина на
 диске; вариант программы с меткой `PMOS_PROGRAM_TAG=updated` записывается
 на диск без пересборки ядра, второй прогон — с испорченной записью магазина),
-`neuron` (Этап IX: порог и суммация — `neuron 2: subthreshold … < 800` и
-`neuron 2: fired … >= 800`; рост пути по Хеббу; `limbic: dopamine +4` и
+`neuron` (Этапы IX–X: порог и суммация — `neuron 2: subthreshold … < 800` и
+`neuron 2: fired … >= 800`; рост причинного пути по STDP; `limbic: dopamine +4` и
 `limbic: N recent paths credited`; после `X` — `limbic: fear … thresholds
 halved` и срабатывание при пороге 400; `S` — `sleep pressure N -> 0`),
 `conditioning` (только `--boot bios`, Этап VIII: два прогона с одним
@@ -160,4 +160,4 @@ qemu-system-x86_64 -m 512M -bios PureMind_Kernel/OVMF.fd \
 - `Orchestrator/CODE_INVENTORY.md` — исходники и раскладка дисков
 - `Orchestrator/INVARIANTS.md` — инварианты (правки трамплина, локов, handoff)
 - `PureMind_Kernel/DEBT_AND_FAILURES.md` — канон аварий
-- `archive/` — устаревшие документы (включая Windows/qwen-эпоху)
+- `checks/` — протоколы реальных прогонов стенда

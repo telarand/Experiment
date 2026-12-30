@@ -106,15 +106,18 @@ impl SynapseMessage {
 /// один заранее выбранный счётчик.
 /// * **счётчик проходов** — для диагностики и затухания при сне.
 ///
-/// Правила пластичности (только для `plastic` связей):
-/// * Хебб: каждый проход повышает эффективность на `(1000 − w)/16`, но не
-///   выше 1000, — частый путь асимптотически выходит на максимум и больше
-///   не растёт (прежние счётчики росли до сотен без всякого потолка);
-/// * дофамин: за тик сигнала `da` эффективность пути со следом меняется на
-///   `2·da`, но не выходит за 100..=1000 — связь не рвётся;
-/// * забывание: путь без следа медленно слабеет (1 за 1024 тиков), при сне
-///   неиспользованный — сразу на 25 (`memory::decay_unused`).
-///
+/// Правила пластичности (только для `plastic` связей) — Этап X, WP-34:
+/// **STDP** — пластичность, зависящая от *времени* между импульсом и спайком:
+/// * LTP: импульс прошёл, приёмник сработал — связь усиливается на
+///   `A_LTP · след_пре / 512` (чем свежее импульс, тем сильнее урок);
+/// * LTD: приёмник сработал, *потом* пришёл импульс — связь ослабляется на
+///   `A_LTD · след_поста / 256` (импульс «опоздал», причинности нет);
+/// * дофамин поверх STDP: награда/неудача меняют эффективность путей со
+///   свежим следом (`2·da` за тик) — reward-modulated STDP;
+/// * забывание: путь без следов медленно возвращается к точке покоя
+///   (1 за 1024 тика), при сне неиспользованный слабеет сразу на 25.
+/// Причинность здесь — реальный механизм отбора: крепнут только пути,
+/// чьи импульсы *предсказали* спайк приёмника.
 /// Врождённые дуги (ствол↔таламус↔кора, ствол↔Кора Ring 3, COM1) начинаются
 /// с эффективности 1000: они обязаны работать с первого такта. «Наивные»
 /// пути остальных органов начинаются с 400: орган слышит, но Кору будит
@@ -129,7 +132,12 @@ pub struct SynapseWeight {
     baseline: u32,
     weight: AtomicU32,
     activation_count: AtomicU32,
+    /// След пресинаптической активности: импульс прошёл по пути (Этап X).
     trace: AtomicU32,
+    /// След постсинаптической активности: приёмник сработал недавно.
+    /// Пара следов — то, из чего STDP вычисляет знак и величину изменения:
+    /// импульс **до** спайка усиливает связь, спайк **до** импульса — ослабляет.
+    post_trace: AtomicU32,
 }
 
 /// Диапазон эффективности: связь слабеет, но не рвётся.
@@ -141,9 +149,14 @@ pub const W_NAIVE: u32 = 400;
 /// Возбуждение, которое вносит в Кору фоновый гейт от Таламуса (бодрствование):
 /// сам по себе он кору не будит — три таких гейта складываются в один спайк.
 pub const W_AROUSAL: u32 = 200;
-/// Окно «недавней активности» в тиках таймера.
+/// Окно пресинаптического следа в тиках таймера (τ+ для LTP).
 pub const TRACE_MAX: u32 = 512;
-const W_STEP: u32 = 16;
+/// Окно постсинаптического следа (τ− для LTD) — короче пресинаптического.
+pub const POST_TRACE_MAX: u32 = 256;
+/// Амплитуда STDP: усиление (импульс → спайк) и ослабление (спайк → импульс).
+/// Асимметрия в пользу LTP — связь охотнее крепнет от причинного сигнала.
+pub const A_LTP: i32 = 50;
+pub const A_LTD: i32 = 40;
 pub const W_DECAY: u32 = 25;
 const DA_GAIN: i32 = 2;
 
@@ -157,6 +170,7 @@ impl SynapseWeight {
             weight: AtomicU32::new(weight),
             activation_count: AtomicU32::new(0),
             trace: AtomicU32::new(0),
+            post_trace: AtomicU32::new(0),
         }
     }
     /// Начальная эффективность и пластичность пути.
@@ -197,20 +211,37 @@ impl SynapseWeight {
     pub fn weight(&self) -> u32 { self.weight.load(Ordering::Relaxed) }
     pub fn activation_count(&self) -> u32 { self.activation_count.load(Ordering::Relaxed) }
     pub fn trace(&self) -> u32 { self.trace.load(Ordering::Relaxed) }
+    pub fn post_trace(&self) -> u32 { self.post_trace.load(Ordering::Relaxed) }
     pub fn plastic(&self) -> bool { self.plastic }
 
-    /// Импульс прошёл по синапсу: счётчик, след активности, Хебб.
-    pub fn passage(&self) {
+    /// Пресинаптический спайк: импульс прошёл по синапсу. Ставит след
+    /// активности; если приёмник сработал недавно (след поста свеж), импульс
+    /// «опоздал» — по STDP связь ослабляется (LTD) пропорционально свежести.
+    pub fn pre_spike(&self) {
         self.activation_count.fetch_add(1, Ordering::Relaxed);
         if !self.plastic {
             return;
         }
+        let post = self.post_trace.load(Ordering::Relaxed);
+        if post > 0 {
+            self.add(-(A_LTD * post as i32 / POST_TRACE_MAX as i32));
+        }
         self.trace.store(TRACE_MAX, Ordering::Relaxed);
-        let _ = self.weight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-            // Шаг убывает по мере насыщения: 1000 − максимум, дальше не растём.
-            let step = if w >= W_MAX { 0 } else { ((W_MAX - w) / W_STEP).max(1) };
-            Some(w + step)
-        });
+    }
+
+    /// Постсинаптический спайк: нейрон-приёмник сработал. Если по синапсу
+    /// недавно проходил импульс (след прес свеж) — связь усиливается (LTP)
+    /// пропорционально свежести: причинный сигнал учит связь. Ставит след
+    /// поста: импульсы, пришедшие **после** спайка, будут ослаблены.
+    pub fn post_spike(&self) {
+        if !self.plastic {
+            return;
+        }
+        let pre = self.trace.load(Ordering::Relaxed);
+        if pre > 0 {
+            self.add(A_LTP * pre as i32 / TRACE_MAX as i32);
+        }
+        self.post_trace.store(POST_TRACE_MAX, Ordering::Relaxed);
     }
 
     fn add(&self, delta: i32) {
@@ -235,6 +266,10 @@ impl SynapseWeight {
         if !self.plastic {
             return;
         }
+        let post = self.post_trace.load(Ordering::Relaxed);
+        if post > 0 {
+            self.post_trace.fetch_sub(1, Ordering::Relaxed);
+        }
         let trace = self.trace.load(Ordering::Relaxed);
         if trace == 0 {
             // Забывание — гомеостатическое: выученное изменение сверху
@@ -246,6 +281,8 @@ impl SynapseWeight {
         }
         self.trace.fetch_sub(1, Ordering::Relaxed);
         if da != 0 {
+            // Дофамин поверх STDP: награда/неудача масштабируют недавний опыт
+            // (reward-modulated STPD — модулятор не знает, какой путь виноват).
             self.add(da * DA_GAIN);
         }
     }
@@ -257,6 +294,7 @@ impl SynapseWeight {
             return false;
         }
         let fresh = self.trace.swap(0, Ordering::Relaxed) > 0;
+        self.post_trace.store(0, Ordering::Relaxed);
         if fresh {
             self.add(50);
         }
@@ -268,6 +306,7 @@ impl SynapseWeight {
         self.weight.store(weight.clamp(W_MIN, W_MAX), Ordering::Relaxed);
         self.activation_count.store(activations, Ordering::Relaxed);
         self.trace.store(0, Ordering::Relaxed);
+        self.post_trace.store(0, Ordering::Relaxed);
     }
 }
 
@@ -281,7 +320,7 @@ pub static DROPPED_BY_TARGET: [AtomicU64; MAX_NEURONS] = [const { AtomicU64::new
 /// нейрон — решает его потенциал и порог (`scheduler::excite`).
 pub fn transmit(path: Path, msg: SynapseMessage) -> bool {
     let synapse = &SYNAPSES[path as usize];
-    synapse.passage();
+    synapse.pre_spike();
     let w = synapse.weight();
     let delivered = send_counted(msg);
     if delivered {

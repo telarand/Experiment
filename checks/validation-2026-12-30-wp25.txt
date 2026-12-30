@@ -1,0 +1,17 @@
+=== [uefi] сценарий: smoke
+Итог: 10 прошло, 0 провалено; лог: /tmp/pmos-jdrkeg22/serial.log
+=== [uefi] сценарий: ring3
+Итог: 17 прошло, 0 провалено; лог: /tmp/pmos-s4gcgs7v/serial.log
+=== [uefi] сценарий: memory
+Итог: 7 прошло, 0 провалено; лог: /tmp/pmos-eh8ccxeb
+=== [uefi] сценарий: learning
+Итог: 4 прошло, 0 провалено; лог: /tmp/pmos-ldgbki2s/serial.log
+=== [bios] сценарий: smoke
+Итог: 10 прошло, 0 провалено; лог: /tmp/pmos-3y5b7mpa/serial.log
+=== [bios] сценарий: ring3
+Итог: 17 прошло, 0 провалено; лог: /tmp/pmos-7lqrqivu/serial.log
+=== [bios] сценарий: memory
+Итог: 7 прошло, 0 провалено; лог: /tmp/pmos-u0syk5z8
+=== [bios] сценарий: learning
+Итог: 4 прошло, 0 провалено; лог: /tmp/pmos-_z1e5j9a/serial.log
+ИТОГ: все сценарии пройдены в обоих режимах загрузки
